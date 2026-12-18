@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -2714,10 +2713,12 @@ func chunkFile(job chunkingData) (string, error) {
 		err := fmt.Errorf("failed to seek file: %v", err)
 		return "", err
 	}
-	buf := make([]byte, blkSize)
-	n, err := file.Read(buf)
-	if err != nil {
-		err := fmt.Errorf("failed to seek file: %v", err)
+	bp := getBlockBuf(int64(blkSize))
+	defer putBlockBuf(bp)
+	buf := *bp
+	n, err := io.ReadFull(file, buf)
+	if err != nil && err != io.ErrUnexpectedEOF {
+		err := fmt.Errorf("failed to read file: %v", err)
 		return "", err
 	}
 	buf = buf[:n]
@@ -2739,7 +2740,7 @@ func writeChunk(repoID string, input []byte, blkSize int64, cryptKey *seafileCry
 			err := fmt.Errorf("failed to encrypt block: %v", err)
 			return "", err
 		}
-		checkSum := sha1.Sum(encoded)
+		checkSum := sha1Chunked(encoded)
 		blkID = hex.EncodeToString(checkSum[:])
 		if exists, err := blockmgr.Exists(repoID, blkID); err == nil && exists {
 			return blkID, nil
@@ -2751,7 +2752,7 @@ func writeChunk(repoID string, input []byte, blkSize int64, cryptKey *seafileCry
 			return "", err
 		}
 	} else {
-		checkSum := sha1.Sum(input)
+		checkSum := sha1Chunked(input)
 		blkID = hex.EncodeToString(checkSum[:])
 		if exists, err := blockmgr.Exists(repoID, blkID); err == nil && exists {
 			return blkID, nil

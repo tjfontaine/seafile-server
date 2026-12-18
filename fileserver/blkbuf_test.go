@@ -8,6 +8,8 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/haiwen/seafile-server/fileserver/blockmgr"
@@ -136,3 +138,37 @@ func benchRead(b *testing.B, fn func(*multipart.FileHeader) [sha1.Size]byte) {
 
 func BenchmarkRawBlockReadOld(b *testing.B) { benchRead(b, oldIndexRawBlock) }
 func BenchmarkRawBlockReadNew(b *testing.B) { benchRead(b, newIndexRawBlock) }
+
+func TestChunkFile(t *testing.T) {
+	blkbufSetup(t)
+	dir := t.TempDir()
+
+	data := make([]byte, 2*(1<<23)+3<<20+7)
+	rand.Read(data)
+	path := filepath.Join(dir, "upload")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	for off := 0; off < len(data); off += 1 << 23 {
+		end := off + 1<<23
+		if end > len(data) {
+			end = len(data)
+		}
+		sum := sha1.Sum(data[off:end])
+		want := hex.EncodeToString(sum[:])
+		id, err := chunkFile(chunkingData{repoID: blkbufTestRepo, filePath: path, offset: int64(off)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id != want {
+			t.Fatalf("block at %d: id %s, want %s", off, id, want)
+		}
+		if err := blockmgr.Read(blkbufTestRepo, id, &got); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !bytes.Equal(got.Bytes(), data) {
+		t.Fatal("reassembled content differs")
+	}
+}
