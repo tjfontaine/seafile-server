@@ -243,6 +243,8 @@ seaf_block_manager_verify_block (SeafBlockManager *mgr,
         if (n < 0) {
             seaf_warning ("Failed to read block %s:%.8s.\n", store_id, block_id);
             *io_error = TRUE;
+            seaf_block_manager_close_block (mgr, h);
+            seaf_block_manager_block_handle_free (mgr, h);
             return FALSE;
         }
         if (n == 0)
