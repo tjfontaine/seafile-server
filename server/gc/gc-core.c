@@ -292,7 +292,7 @@ update_valid_since_time (SeafRepo *repo, gint64 new_time)
 }
 
 static GCData *
-gc_data_new (SeafRepo *repo, Bloom *blocks_index, Bloom *fs_index, int verbose)
+gc_data_new (SeafRepo *repo, Bloom *blocks_index, Bloom *fs_index, int verbose, int dry_run)
 {
     GCData *data;
     data = g_new0(GCData, 1);
@@ -308,7 +308,10 @@ gc_data_new (SeafRepo *repo, Bloom *blocks_index, Bloom *fs_index, int verbose)
     gint64 truncate_time;
     truncate_time = seaf_repo_manager_get_repo_truncate_time (repo->manager,
                                                               repo->id);
-    update_valid_since_time (repo, truncate_time);
+    /* A dry run must not change anything, including how far back history is
+     * readable. */
+    if (!dry_run)
+        update_valid_since_time (repo, truncate_time);
     data->truncate_time = truncate_time;
 
     data->keep_alive_last_time = (gint64)time(NULL);
@@ -689,7 +692,8 @@ populate_gc_index_for_virtual_repos (SeafRepo *repo,
                                      Bloom *blocks_index,
                                      Bloom *fs_index,
                                      SeafDBTrans *trans,
-                                     int verbose)
+                                     int verbose,
+                                     int dry_run)
 {
     GList *vrepo_ids = NULL, *ptr;
     char *repo_id;
@@ -714,7 +718,7 @@ populate_gc_index_for_virtual_repos (SeafRepo *repo,
             goto out;
         }
 
-        data = gc_data_new (vrepo, blocks_index, fs_index, verbose);
+        data = gc_data_new (vrepo, blocks_index, fs_index, verbose, dry_run);
         *virtual_repos = g_list_prepend (*virtual_repos, data);
 
         scan_ret = populate_gc_index_for_repo (data, trans);
@@ -816,7 +820,7 @@ gc_v1_repo (SeafRepo *repo, int dry_run, int online, int verbose, int rm_fs)
         }
     }
 
-    data = gc_data_new (repo, blocks_index, fs_index, verbose);
+    data = gc_data_new (repo, blocks_index, fs_index, verbose, dry_run);
     ret = populate_gc_index_for_repo (data, trans);
     if (ret < 0) {
         goto out;
@@ -828,7 +832,7 @@ gc_v1_repo (SeafRepo *repo, int dry_run, int online, int verbose, int rm_fs)
      * it's necessary to do GC for them together.
      */
     ret = populate_gc_index_for_virtual_repos (repo, &virtual_repos,
-                                               blocks_index, fs_index, trans, verbose);
+                                               blocks_index, fs_index, trans, verbose, dry_run);
     if (ret < 0) {
         goto out;
     }
