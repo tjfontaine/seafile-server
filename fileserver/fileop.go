@@ -1189,7 +1189,10 @@ func uploadAjaxCB(rsp http.ResponseWriter, r *http.Request) *appError {
 func formatJSONError(rsp http.ResponseWriter, err *appError) {
 	if err.Message != "" {
 		rsp.Header().Set("Content-Type", "application/json; charset=utf-8")
-		err.Message = fmt.Sprintf("{\"error\": \"%s\"}", err.Message)
+		// Marshal, not Sprintf: messages hold newlines, quotes and file names, which upstream
+		// wrote into the JSON string unescaped, so clients got invalid JSON.
+		b, _ := json.Marshal(map[string]string{"error": err.Message})
+		err.Message = string(b)
 	}
 }
 
@@ -3353,8 +3356,8 @@ func doUpdate(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bo
 }
 
 // versionConflict answers 409 with the file id the server has now, so the client can keep both copies.
-// The id goes in the X-Seafile-Current-File-Id header and at the end of the message: the
-// upload handlers wrap messages as {"error": "..."} without escaping, so the message stays plain.
+// The id goes in the X-Seafile-Current-File-Id header and at the end of the message, which the
+// upload handlers send as {"error": "..."}.
 func versionConflict(rsp http.ResponseWriter, current string) *appError {
 	rsp.Header().Set("X-Seafile-Current-File-Id", current)
 	msg := "file changed on the server; current_file_id=" + current
