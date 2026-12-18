@@ -35,6 +35,15 @@ char *strcasestr (const char *haystack, const char *needle);
 
 #include "db.h"
 
+/* The server writes commits with fsync (commit-mgr.c); the fs objects they
+ * point to must be on disk first, or a power loss can leave a commit whose
+ * tree is missing. */
+#ifdef SEAFILE_SERVER
+#define FS_OBJ_NEED_SYNC TRUE
+#else
+#define FS_OBJ_NEED_SYNC FALSE
+#endif
+
 #define SEAF_TMP_EXT "~"
 
 struct _SeafFSManagerPriv {
@@ -464,7 +473,7 @@ write_seafile (SeafFSManager *fs_mgr,
         }
 
         if (seaf_obj_store_write_obj (fs_mgr->obj_store, repo_id, version, seafile_id,
-                                      compressed, outlen, FALSE) < 0)
+                                      compressed, outlen, FS_OBJ_NEED_SYNC) < 0)
             ret = -1;
         g_free (compressed);
         free (ondisk);
@@ -477,7 +486,7 @@ write_seafile (SeafFSManager *fs_mgr,
         }
 
         if (seaf_obj_store_write_obj (fs_mgr->obj_store, repo_id, version, seafile_id,
-                                      ondisk, ondisk_size, FALSE) < 0)
+                                      ondisk, ondisk_size, FS_OBJ_NEED_SYNC) < 0)
             ret = -1;
         g_free (ondisk);
     }
@@ -1395,7 +1404,7 @@ seafile_save (SeafFSManager *fs_mgr,
         return -1;
 
     if (seaf_obj_store_write_obj (fs_mgr->obj_store, repo_id, version, file->file_id,
-                                  data, len, FALSE) < 0)
+                                  data, len, FS_OBJ_NEED_SYNC) < 0)
         ret = -1;
 
     g_free (data);
@@ -1865,7 +1874,7 @@ seaf_dir_save (SeafFSManager *fs_mgr,
         return 0;
 
     if (seaf_obj_store_write_obj (fs_mgr->obj_store, repo_id, version, dir->dir_id,
-                                  dir->ondisk, dir->ondisk_size, FALSE) < 0)
+                                  dir->ondisk, dir->ondisk_size, FS_OBJ_NEED_SYNC) < 0)
         ret = -1;
 
     return ret;

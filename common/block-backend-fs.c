@@ -25,6 +25,7 @@ struct _BHandle {
     int     fd;
     int     rw_type;
     char    *tmp_file;
+    gboolean sync_failed;
 };
 
 typedef struct {
@@ -128,6 +129,17 @@ block_backend_fs_close_block (BlockBackend *bend,
 {
     int ret;
 
+#if defined(SEAFILE_SERVER) && defined(__linux__)
+    /* A block must be on disk before the rename in commit_block publishes it:
+     * the commit that refers to it is fsynced, so without this a power loss
+     * can leave a commit pointing at an empty or missing block. */
+    if (handle->rw_type == BLOCK_WRITE && fsync (handle->fd) < 0 && errno != EINVAL) {
+        seaf_warning ("[block bend] failed to fsync block %s:%s: %s\n",
+                      handle->store_id, handle->block_id, strerror(errno));
+        handle->sync_failed = TRUE;
+    }
+#endif
+
     ret = close (handle->fd);
 
     return ret;
@@ -184,11 +196,27 @@ block_backend_fs_commit_block (BlockBackend *bend,
         return -1;
     }
 
+    if (handle->sync_failed)
+        return -1;
+
     if (g_rename (handle->tmp_file, path) < 0) {
         seaf_warning ("[block bend] failed to commit block %s:%s: %s\n",
                       handle->store_id, handle->block_id, strerror(errno));
         return -1;
     }
+
+#if defined(SEAFILE_SERVER) && defined(__linux__)
+    /* Make the rename itself durable. */
+    char *parent_dir = g_path_get_dirname (path);
+    int dir_fd = open (parent_dir, O_RDONLY);
+    if (dir_fd >= 0) {
+        if (fsync (dir_fd) < 0 && errno != EINVAL)
+            seaf_warning ("[block bend] failed to fsync dir %s: %s\n",
+                          parent_dir, strerror(errno));
+        close (dir_fd);
+    }
+    g_free (parent_dir);
+#endif
 
     return 0;
 }

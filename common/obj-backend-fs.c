@@ -231,11 +231,16 @@ save_obj_contents (const char *path, const void *data, int len, gboolean need_sy
     if (writen (fd, data, len) < 0) {
         seaf_warning ("[obj backend] Failed to write obj %s: %s.\n",
                       tmp_path, strerror(errno));
+        close (fd);
+        g_unlink (tmp_path);
         return -1;
     }
 
-    if (need_sync && fsync_obj_contents (fd) < 0)
+    if (need_sync && fsync_obj_contents (fd) < 0) {
+        close (fd);
+        g_unlink (tmp_path);
         return -1;
+    }
 
     /* Close may return error, especially in NFS. */
     if (close (fd) < 0) {
