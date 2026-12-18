@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -395,6 +396,8 @@ func newHTTPRouter() *mux.Router {
 		appHandler(getCheckQuotaCB))
 	r.Handle("/repo/{repoid:[\\da-z]{8}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{12}}/jwt-token{slash:\\/?}",
 		appHandler(getJWTTokenCB))
+	r.Handle("/repo/{repoid:[\\da-z]{8}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{12}}/token{slash:\\/?}",
+		appHandler(revokeTokenCB))
 
 	// seadrive api
 	r.Handle("/repo/{repoid:[\\da-z]{8}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{12}}/block-map/{id:[\\da-z]{40}}",
@@ -418,8 +421,17 @@ func newHTTPRouter() *mux.Router {
 	return r
 }
 
+// protocolExtensions lists what this server adds to sync protocol 2, for clients that want to use it
+// and fall back on stock servers (which answer only {"version": 2}):
+//   - token-revoke: DELETE /repo/<id>/token revokes the presented sync token.
+//   - expected-file-id: update-api and upload-blks-api take expected_file_id (409 on mismatch).
+//   - verified-sync-upload: sync-protocol block, fs and commit uploads are checked against their ids.
+var protocolExtensions = []string{"token-revoke", "expected-file-id", "verified-sync-upload"}
+
 func handleProtocolVersion(rsp http.ResponseWriter, r *http.Request) {
-	io.WriteString(rsp, "{\"version\": 2}")
+	ext, _ := json.Marshal(protocolExtensions)
+	rsp.Header().Set("Content-Type", "application/json")
+	io.WriteString(rsp, `{"version": 2, "extensions": `+string(ext)+`}`)
 }
 
 type appError struct {

@@ -1364,7 +1364,7 @@ func validateToken(r *http.Request, repoID string, skipCache bool) (string, *app
 		}
 	}
 
-	email, err := repomgr.GetEmailByToken(repoID, token)
+	email, err := tokenLookup(repoID, token)
 	if err != nil {
 		log.Errorf("Failed to get email by token %.8s...: %v", token, err) // never log a whole token
 		tokenCache.Delete(token)
@@ -1383,6 +1383,36 @@ func validateToken(r *http.Request, repoID string, skipCache bool) (string, *app
 	tokenCache.Store(token, info)
 
 	return email, nil
+}
+
+// Token lookups and revocation go through these so the handlers can be tested without a database.
+var tokenLookup = repomgr.GetEmailByToken
+var tokenRevoke = repomgr.RevokeRepoToken
+
+// revokeTokenCB handles DELETE /repo/<id>/token: the client revokes the sync token it presents
+// (sign-out, device removed, token suspected leaked). The token is checked against the database,
+// not the auth cache, then deleted with its device record and dropped from the cache, so it stops
+// working at once. Upstream only lets seahub (and so the web UI or the desktop daemon's own
+// unsync) remove a token, which leaves non-daemon clients no way to retire their own.
+func revokeTokenCB(rsp http.ResponseWriter, r *http.Request) *appError {
+	if r.Method != http.MethodDelete {
+		return &appError{nil, "Method not allowed.\n", http.StatusMethodNotAllowed}
+	}
+	repoID := mux.Vars(r)["repoid"]
+	if _, appErr := validateToken(r, repoID, true); appErr != nil {
+		return appErr
+	}
+	token := r.Header.Get("Seafile-Repo-Token")
+	if token == "" {
+		token = utils.GetAuthorizationToken(r.Header)
+	}
+	if err := tokenRevoke(repoID, token); err != nil {
+		return &appError{fmt.Errorf("failed to revoke token %.8s... of repo %s: %v", token, repoID, err), "", http.StatusInternalServerError}
+	}
+	tokenCache.Delete(token)
+	rsp.Header().Set("Content-Type", "application/json; charset=utf-8")
+	io.WriteString(rsp, `{"revoked": true}`)
+	return nil
 }
 
 func validateClientVer(clientVer string) int {

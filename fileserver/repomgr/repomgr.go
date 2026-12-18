@@ -352,6 +352,30 @@ func GetEmailByToken(repoID string, token string) (string, error) {
 	return email, nil
 }
 
+// RevokeRepoToken deletes one sync token of a library and its device record (RepoTokenPeerInfo).
+func RevokeRepoToken(repoID, token string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), option.DBOpTimeout)
+	defer cancel()
+	tx, err := seafileDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, "DELETE FROM RepoUserToken WHERE repo_id = ? AND token = ?", repoID, token)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return tx.Commit()
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM RepoTokenPeerInfo WHERE token = ?", token); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // GetRepoStatus return repo status by repo id.
 func GetRepoStatus(repoID string) (int, error) {
 	var status int
