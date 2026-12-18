@@ -131,6 +131,13 @@ main(int argc, char *argv[])
             thread_num = atoi(optarg);
             break;
         case 'i':
+            /* The prefix goes into a LIKE pattern: only library-id characters,
+             * so it can neither inject SQL nor match everything with '%'. */
+            if (optarg[0] == '\0' || strlen (optarg) > 36 ||
+                strspn (optarg, "0123456789abcdef-") != strlen (optarg)) {
+                fprintf (stderr, "Invalid --id-prefix: use 1 to 36 characters of a library id.\n");
+                exit (1);
+            }
             id_prefix = g_strdup(optarg);
             break;
         default:
