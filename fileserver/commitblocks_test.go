@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/haiwen/seafile-server/fileserver/blockmgr"
@@ -62,5 +64,56 @@ func TestCommitBlocksMissingBlock(t *testing.T) {
 	ids = append(ids, "0123456789012345678901234567890123456789")
 	if _, appErr := indexExistedFileBlocks(blkbufTestRepo, 1, ids, 200); appErr == nil || appErr.Code != seafHTTPResBlockMissing {
 		t.Fatalf("missing block: want %d, got %+v", seafHTTPResBlockMissing, appErr)
+	}
+}
+
+// commit-blocks with expected_file_id: the commit only goes ahead while the file has that id.
+func TestCommitBlocksExpectedFileID(t *testing.T) {
+	commitBlocksSetup(t)
+	ids := putTestBlocks(t, 4096)
+	fileID, appErr := indexExistedFileBlocks(blkbufTestRepo, 1, ids, 4096)
+	if appErr != nil {
+		t.Fatal(appErr)
+	}
+	sub, err := fsmgr.NewSeafdir(1, []*fsmgr.SeafDirent{fsmgr.NewDirent(fileID, "a.txt", 0100644, 1, "u", 4096)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fsmgr.SaveSeafdir(blkbufTestRepo, sub); err != nil {
+		t.Fatal(err)
+	}
+	root, err := fsmgr.NewSeafdir(1, []*fsmgr.SeafDirent{fsmgr.NewDirent(sub.DirID, "docs", 040000, 1, "u", 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fsmgr.SaveSeafdir(blkbufTestRepo, root); err != nil {
+		t.Fatal(err)
+	}
+
+	if cur, ok := expectedFileMatches(blkbufTestRepo, root.DirID, "/docs/a.txt", fileID); !ok || cur != fileID {
+		t.Fatalf("right id: got %q %v", cur, ok)
+	}
+	other := "0123456789abcdef0123456789abcdef01234567"
+	if cur, ok := expectedFileMatches(blkbufTestRepo, root.DirID, "/docs/a.txt", other); ok || cur != fileID {
+		t.Fatalf("stale id: got %q %v, want current %q and a conflict", cur, ok, fileID)
+	}
+	if cur, ok := expectedFileMatches(blkbufTestRepo, root.DirID, "/docs/gone.txt", fileID); ok || cur != "" {
+		t.Fatalf("missing file: got %q %v", cur, ok)
+	}
+}
+
+func TestCommitBlocksInvalidExpectedFileID(t *testing.T) {
+	var body bytes.Buffer
+	w := multipart.NewWriter(&body)
+	for k, v := range map[string]string{"parent_dir": "/", "file_name": "a.txt", "file_size": "1",
+		"commitonly": "true", "blockids": "[]", "expected_file_id": "not-an-id"} {
+		w.WriteField(k, v)
+	}
+	w.Close()
+	r := httptest.NewRequest("POST", "/upload-blks-api/x", &body)
+	r.Header.Set("Content-Type", w.FormDataContentType())
+	appErr := doUploadBlks(httptest.NewRecorder(), r, &recvData{repoID: blkbufTestRepo, parentDir: "/", user: "u"})
+	if appErr == nil || appErr.Code != http.StatusBadRequest {
+		t.Fatalf("invalid expected_file_id: want 400, got %+v", appErr)
 	}
 }

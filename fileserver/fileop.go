@@ -3687,6 +3687,16 @@ func doUploadBlks(rsp http.ResponseWriter, r *http.Request, fsm *recvData) *appE
 		return &appError{nil, msg, http.StatusBadRequest}
 	}
 
+	// expected_file_id, as on update-api: replace the file only while it still has this id (409 with
+	// the current id otherwise). It implies replace=1.
+	expectedFileID := strings.TrimSpace(r.FormValue("expected_file_id"))
+	if expectedFileID != "" {
+		if !utils.IsObjectIDValid(expectedFileID) {
+			return &appError{nil, "Invalid expected_file_id.\n", http.StatusBadRequest}
+		}
+		replaceExisted = true
+	}
+
 	commitOnlyStr, ok := r.Form["commitonly"]
 	if !ok || len(commitOnlyStr) == 0 {
 		msg := "Only commit supported.\n"
@@ -3703,7 +3713,7 @@ func doUploadBlks(rsp http.ResponseWriter, r *http.Request, fsm *recvData) *appE
 		return &appError{nil, msg, http.StatusBadRequest}
 	}
 
-	fileID, appErr := commitFileBlocks(repoID, parentDir, fileName, blockIDsJSON, user, fileSize, replaceExisted, lastModify)
+	fileID, appErr := commitFileBlocks(rsp, repoID, parentDir, fileName, blockIDsJSON, user, fileSize, replaceExisted, lastModify, expectedFileID)
 	if appErr != nil {
 		return appErr
 	}
@@ -3729,7 +3739,14 @@ func doUploadBlks(rsp http.ResponseWriter, r *http.Request, fsm *recvData) *appE
 	return nil
 }
 
-func commitFileBlocks(repoID, parentDir, fileName, blockIDsJSON, user string, fileSize int64, replace bool, lastModify int64) (string, *appError) {
+// expectedFileMatches reports the id of the file at fullPath under rootID ("" if there is none) and
+// whether it equals expected.
+func expectedFileMatches(storeID, rootID, fullPath, expected string) (string, bool) {
+	cur, _, _ := fsmgr.GetObjIDByPath(storeID, rootID, fullPath)
+	return cur, cur == expected
+}
+
+func commitFileBlocks(rsp http.ResponseWriter, repoID, parentDir, fileName, blockIDsJSON, user string, fileSize int64, replace bool, lastModify int64, expectedFileID string) (string, *appError) {
 	repo := repomgr.Get(repoID)
 	if repo == nil {
 		msg := "Failed to get repo.\n"
@@ -3754,6 +3771,14 @@ func commitFileBlocks(repoID, parentDir, fileName, blockIDsJSON, user string, fi
 	if strings.Contains(parentDir, "//") {
 		msg := "parent_dir contains // sequence.\n"
 		return "", &appError{nil, msg, http.StatusBadRequest}
+	}
+
+	fullPath := filepath.Join(canonPath, fileName)
+	// Cheap early check before any indexing; repeated against each head the commit is built on.
+	if expectedFileID != "" {
+		if cur, ok := expectedFileMatches(repo.StoreID, headCommit.RootID, fullPath, expectedFileID); !ok {
+			return "", versionConflict(rsp, cur)
+		}
 	}
 
 	var blkIDs []string
@@ -3785,6 +3810,41 @@ func commitFileBlocks(repoID, parentDir, fileName, blockIDsJSON, user string, fi
 	}
 	mode := (syscall.S_IFREG | 0644)
 	newDent := fsmgr.NewDirent(fileID, fileName, uint32(mode), mtime, user, fileSize)
+
+	if expectedFileID != "" {
+		// As update-api: commit without the automatic merge and, if the branch moved, go again on the
+		// new head only while the file still has the expected id.
+		desc := fmt.Sprintf("Modified \"%s\"", fileName)
+		for attempt := 0; ; attempt++ {
+			if cur, ok := expectedFileMatches(repo.StoreID, headCommit.RootID, fullPath, expectedFileID); !ok {
+				return "", versionConflict(rsp, cur)
+			}
+			var names []string
+			rootID, err := doPostMultiFiles(repo, headCommit.RootID, canonPath, []*fsmgr.SeafDirent{newDent}, user, true, &names)
+			if err != nil {
+				err := fmt.Errorf("failed to post file %s to %s in repo %s: %v", fileName, canonPath, repo.ID, err)
+				return "", &appError{err, "", http.StatusInternalServerError}
+			}
+			_, err = genNewCommit(repo, headCommit, rootID, user, desc, false, gcID, true)
+			if err == nil {
+				return fileID, nil
+			}
+			if errors.Is(err, ErrGCConflict) {
+				return "", &appError{nil, "GC Conflict.\n", http.StatusConflict}
+			}
+			if !errors.Is(err, ErrConflict) || attempt >= 4 {
+				err := fmt.Errorf("failed to generate new commit: %v", err)
+				return "", &appError{err, "", http.StatusInternalServerError}
+			}
+			if repo = repomgr.Get(repoID); repo == nil {
+				return "", &appError{fmt.Errorf("failed to get repo %s", repoID), "", http.StatusInternalServerError}
+			}
+			if headCommit, err = commitmgr.Load(repo.ID, repo.HeadCommitID); err != nil {
+				return "", &appError{fmt.Errorf("failed to get head commit for repo %s", repo.ID), "", http.StatusInternalServerError}
+			}
+		}
+	}
+
 	var names []string
 	rootID, err := doPostMultiFiles(repo, headCommit.RootID, canonPath, []*fsmgr.SeafDirent{newDent}, user, replace, &names)
 	if err != nil {
