@@ -2,10 +2,39 @@
 package objstore
 
 import (
+	"bufio"
 	"io"
 	"os"
 	"path"
+	"sync"
 )
+
+// writeBufSize is the size of the writes to an object's temp file when the
+// object arrives as a stream (a sync-protocol block PUT), instead of one
+// write per 32 KiB network read.
+const writeBufSize = 1 << 20
+
+var writeBufPool = sync.Pool{
+	New: func() any { return bufio.NewWriterSize(nil, writeBufSize) },
+}
+
+// writerOnly hides *os.File's ReadFrom, so bufio.Writer fills its buffer
+// before writing.
+type writerOnly struct{ io.Writer }
+
+// copyCoalesced copies r to f in writes of up to writeBufSize. A reader that
+// already holds its data (bytes.Reader, bytes.Buffer) is written directly.
+func copyCoalesced(f *os.File, r io.Reader) error {
+	bw := writeBufPool.Get().(*bufio.Writer)
+	bw.Reset(writerOnly{f})
+	_, err := io.Copy(bw, r)
+	if err == nil {
+		err = bw.Flush()
+	}
+	bw.Reset(nil)
+	writeBufPool.Put(bw)
+	return err
+}
 
 type fsBackend struct {
 	// Path of the object directory
@@ -67,7 +96,7 @@ func (b *fsBackend) write(repoID string, objID string, r io.Reader, sync bool) e
 	defer os.Remove(tFile.Name())
 	defer tFile.Close()
 
-	_, err = io.Copy(tFile, r)
+	err = copyCoalesced(tFile, r)
 	if err != nil {
 		return err
 	}
