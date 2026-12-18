@@ -498,6 +498,12 @@ func recvFSCB(rsp http.ResponseWriter, r *http.Request) *appError {
 			continue
 		}
 
+		// The object must hash to its id (sync-protocol repos are version 1).
+		if err := verifyFSObject(objID, fsBuf[44:44+objSize]); err != nil {
+			log.Warnf("rejected fs object in recv-fs for %.8s from %s: %v", storeID, user, err)
+			return &appError{nil, err.Error() + "\n", http.StatusBadRequest}
+		}
+
 		objBuffer := bytes.NewBuffer(fsBuf[44 : 44+objSize])
 		if err := fsmgr.WriteRaw(storeID, objID, objBuffer); err != nil {
 			err := fmt.Errorf("Failed to write fs obj %s:%s : %v", storeID, objID, err)
@@ -818,10 +824,20 @@ func putSendBlockCB(rsp http.ResponseWriter, r *http.Request) *appError {
 	}
 
 	if exists, err := blockmgr.Exists(storeID, blockID); err == nil && exists {
-		return nil
+		// Self-heal: a stored block that does not hash to its id is replaced by
+		// this verified upload instead of being kept forever.
+		intact, rerr := storedBlockIntact(storeID, blockID)
+		if rerr == nil && intact {
+			return nil
+		}
+		log.Warnf("block %.8s:%s is damaged (intact=%v, err=%v); replacing it with a verified upload", storeID, blockID, intact, rerr)
 	}
 
-	if err := blockmgr.Write(storeID, blockID, r.Body); err != nil {
+	if err := writeVerifiedBlock(storeID, blockID, r.Body); err != nil {
+		if errors.Is(err, errBlockMismatch) || errors.Is(err, errSyncBlockTooLarge) {
+			log.Warnf("rejected block PUT %.8s:%s from %s: %v", storeID, blockID, user, err)
+			return &appError{nil, err.Error() + "\n", http.StatusBadRequest}
+		}
 		err := fmt.Errorf("Failed to write block %.8s:%s: %v", storeID, blockID, err)
 		return &appError{err, "", http.StatusInternalServerError}
 	}
@@ -977,6 +993,11 @@ func putCommitCB(rsp http.ResponseWriter, r *http.Request) *appError {
 	if commit.RepoID != repoID {
 		msg := "The repo id in commit does not match current repo id"
 		return &appError{nil, msg, http.StatusBadRequest}
+	}
+
+	// Store the commit only under the id the client asked for.
+	if err := checkCommitID(commitID, commit.CommitID); err != nil {
+		return &appError{nil, err.Error() + "\n", http.StatusBadRequest}
 	}
 
 	if err := commitmgr.Save(commit); err != nil {
