@@ -2333,7 +2333,7 @@ func onBranchUpdated(repoID string, commitID string, updateRepoInfo bool) error 
 	}
 
 	if option.EnableNotification {
-		notifRepoUpdate(repoID, commitID)
+		sendRepoUpdateNotification(repoID, commitID)
 	}
 
 	isVirtual, err := repomgr.IsVirtualRepo(repoID)
@@ -2379,13 +2379,39 @@ func notifRepoUpdate(repoID string, commitID string) error {
 	header := map[string][]string{
 		"Authorization": {"Token " + token},
 	}
-	_, _, err = utils.HttpCommon("POST", url, header, bytes.NewReader(msg))
+	_, _, err = utils.HttpCommonTimeout("POST", url, header, bytes.NewReader(msg), notifSendTimeout)
 	if err != nil {
 		log.Warnf("failed to send repo update event: %v", err)
 		return err
 	}
 
 	return nil
+}
+
+// Repo-update notifications are best effort (the notification server keeps no history and
+// clients re-read HEAD when they reconnect), so they must never hold up a commit. Upstream sent
+// them synchronously from onBranchUpdated with a 45 s timeout: a hung notification server stalled
+// every upload and sync commit for up to 45 s. They now go through a bounded queue, sent in order
+// by one goroutine with a short timeout; when the queue is full the event is dropped with a
+// warning, as a failed send was before.
+const notifSendTimeout = 3 * time.Second
+
+var notifQueue = make(chan [2]string, 1024)
+var notifSenderOnce sync.Once
+
+func sendRepoUpdateNotification(repoID, commitID string) {
+	notifSenderOnce.Do(func() {
+		go func() {
+			for ev := range notifQueue {
+				notifRepoUpdate(ev[0], ev[1])
+			}
+		}()
+	})
+	select {
+	case notifQueue <- [2]string{repoID, commitID}:
+	default:
+		log.Warnf("notification queue full, dropped repo update event for %.8s", repoID)
+	}
 }
 
 func doPostMultiFiles(repo *repomgr.Repo, rootID, parentDir string, dents []*fsmgr.SeafDirent, user string, replace bool, names *[]string) (string, error) {

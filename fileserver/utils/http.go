@@ -20,9 +20,14 @@ func GetAuthorizationToken(h http.Header) string {
 }
 
 func HttpCommon(method, url string, header map[string][]string, reader io.Reader) (int, []byte, error) {
+	return HttpCommonTimeout(method, url, header, reader, 45*time.Second)
+}
+
+// HttpCommonTimeout is HttpCommon with a caller-chosen timeout for the whole request.
+func HttpCommonTimeout(method, url string, header map[string][]string, reader io.Reader, timeout time.Duration) (int, []byte, error) {
 	header["Content-Type"] = []string{"application/json"}
 	header["User-Agent"] = []string{"Seafile Server"}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, url, reader)
 	if err != nil {
