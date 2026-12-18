@@ -1201,8 +1201,21 @@ func normalizeUTF8Path(p string) string {
 func doUpload(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bool) *appError {
 	setAccessControl(rsp)
 
-	if err := r.ParseMultipartForm(1 << 20); err != nil {
-		return &appError{nil, "", http.StatusBadRequest}
+	// Resumable chunks: stream the file part straight into the upload's temp file (no spill to a
+	// multipart temp file first). Other requests, and chunks whose file part comes before the
+	// parent_dir field, keep upstream's ParseMultipartForm path.
+	streamed := false
+	if fsm.rstart >= 0 {
+		var appErr *appError
+		streamed, appErr = streamResumableChunk(r, fsm)
+		if appErr != nil {
+			return appErr
+		}
+	}
+	if !streamed {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			return &appError{nil, "", http.StatusBadRequest}
+		}
 	}
 	defer r.MultipartForm.RemoveAll()
 
@@ -1248,7 +1261,15 @@ func doUpload(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bo
 	newParentDir := filepath.Join("/", parentDir, relativePath)
 	defer clearTmpFile(fsm, newParentDir)
 
-	if fsm.rstart >= 0 {
+	if fsm.rstart >= 0 && streamed {
+		if fsm.rend != fsm.fsize-1 {
+			rsp.Header().Set("Content-Type", "application/json; charset=utf-8")
+			success := "{\"success\": true}"
+			rsp.Write([]byte(success))
+
+			return nil
+		}
+	} else if fsm.rstart >= 0 {
 		if parentDir[0] != '/' {
 			msg := "Invalid parent dir"
 			return &appError{nil, msg, http.StatusBadRequest}
@@ -1359,17 +1380,10 @@ func doUpload(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bo
 
 func writeBlockDataToTmpFile(r *http.Request, fsm *recvData, formFiles map[string][]*multipart.FileHeader,
 	repoID, parentDir string) *appError {
-	httpTempDir := filepath.Join(absDataDir, "httptemp")
-
 	fileHeaders, ok := formFiles["file"]
 	if !ok {
 		err := fmt.Errorf("failed to get file from multipart form")
 		return &appError{err, "No file in multipart form.\n", http.StatusBadRequest}
-	}
-
-	filename, err := getFileNameFromMimeHeader(r)
-	if err != nil {
-		return &appError{err, "Invalid filename in mime header.\n", http.StatusBadRequest}
 	}
 
 	handler := fileHeaders[0]
@@ -1379,6 +1393,20 @@ func writeBlockDataToTmpFile(r *http.Request, fsm *recvData, formFiles map[strin
 		return &appError{err, "Internal error.\n", http.StatusInternalServerError}
 	}
 	defer file.Close()
+
+	return writeChunkToTmpFile(r, fsm, r.FormValue, repoID, parentDir, file)
+}
+
+// writeChunkToTmpFile appends one Content-Range chunk, read from src, to the upload's temp file in
+// httptemp. formValue gives the request's form fields (file_mtime).
+func writeChunkToTmpFile(r *http.Request, fsm *recvData, formValue func(string) string,
+	repoID, parentDir string, src io.Reader) *appError {
+	httpTempDir := filepath.Join(absDataDir, "httptemp")
+
+	filename, err := getFileNameFromMimeHeader(r)
+	if err != nil {
+		return &appError{err, "Invalid filename in mime header.\n", http.StatusBadRequest}
+	}
 
 	var f *os.File
 	filePath := filepath.Join("/", parentDir, filename)
@@ -1398,7 +1426,7 @@ func writeBlockDataToTmpFile(r *http.Request, fsm *recvData, formFiles map[strin
 			return &appError{err, "Internal error.\n", http.StatusInternalServerError}
 		}
 
-		fileMtimeStr := normalizeUTF8Path(r.FormValue("file_mtime"))
+		fileMtimeStr := normalizeUTF8Path(formValue("file_mtime"))
 		var mtime int64
 		if fileMtimeStr != "" {
 			t, err := time.Parse(time.RFC3339, fileMtimeStr)
@@ -1444,11 +1472,13 @@ func writeBlockDataToTmpFile(r *http.Request, fsm *recvData, formFiles map[strin
 	if err != nil {
 		return &appError{err, "Internal error.\n", http.StatusInternalServerError}
 	}
-	_, err = io.Copy(f, file)
+	tee := preIndexTee(repoID, tmpFile, fsm, f)
+	_, err = io.Copy(tee, src)
 	if err != nil {
+		tee.abort()
 		return &appError{err, "Internal error.\n", http.StatusInternalServerError}
 	}
-	preIndexAfterWrite(repoID, tmpFile, fsm)
+	tee.done()
 
 	return nil
 }

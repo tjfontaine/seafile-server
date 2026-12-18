@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/hex"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -106,5 +107,80 @@ func TestPreIndexFallsBack(t *testing.T) {
 	p.schedule(tmp+"-gone", int64(len(data)), false)
 	if _, _, ok := preIndexFinish(context.Background(), tmp+"-gone", 1); ok {
 		t.Fatal("index error must fall back")
+	}
+}
+
+// Chunks written through blockTee (in-memory indexing), including a state created mid-upload
+// (blocks already in the file are read back) and odd write sizes.
+func TestBlockTee(t *testing.T) {
+	blkbufSetup(t)
+	preIndexOnce.Do(preIndexInit)
+	bs := 1 << 23
+	data := make([]byte, 6*bs+5<<20+3)
+	rand.Read(data)
+	tmp := filepath.Join(t.TempDir(), "upload")
+	f, err := os.Create(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preIndexGCID = func(string) (string, error) { return "g", nil }
+	var gotIDs []string
+	preIndexWriteFile = func(store string, ver int, size int64, ids []string) (string, error) {
+		gotIDs = ids
+		return "sf", nil
+	}
+	chunk := 9<<20 + 77
+	first := true
+	for off := 0; off < len(data); {
+		end := off + chunk
+		if end > len(data) {
+			end = len(data)
+		}
+		fsm := &recvData{rstart: int64(off), rend: int64(end - 1), fsize: int64(len(data))}
+		// state appears only at the second chunk: the first chunk's full block must be read back
+		if off > 0 && first {
+			preIndexes.Store(tmp, newPreIndex(blkbufTestRepo, "g", int64(len(data))))
+			first = false
+		}
+		var w io.Writer = f
+		var tee *blockTee
+		if !first {
+			tee = preIndexTee("repo", tmp, fsm, f)
+			w = tee
+		}
+		// odd-sized writes
+		for p := off; p < end; {
+			q := p + 100003
+			if q > end {
+				q = end
+			}
+			if _, err := w.Write(data[p:q]); err != nil {
+				t.Fatal(err)
+			}
+			p = q
+		}
+		if tee != nil {
+			tee.done()
+		}
+		off = end
+	}
+	f.Close()
+	id, size, ok := preIndexFinish(context.Background(), tmp, 1)
+	if !ok || id != "sf" || size != int64(len(data)) {
+		t.Fatalf("finish: ok=%v size=%d", ok, size)
+	}
+	for i, bid := range gotIDs {
+		end := (i + 1) * bs
+		if end > len(data) {
+			end = len(data)
+		}
+		sum := sha1.Sum(data[i*bs : end])
+		if bid != hex.EncodeToString(sum[:]) {
+			t.Fatalf("block %d id %s", i, bid)
+		}
+		var got bytes.Buffer
+		if err := blockmgr.Read(blkbufTestRepo, bid, &got); err != nil || !bytes.Equal(got.Bytes(), data[i*bs:end]) {
+			t.Fatalf("block %d content: %v", i, err)
+		}
 	}
 }

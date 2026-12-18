@@ -18,6 +18,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"time"
@@ -37,6 +38,7 @@ type preIndex struct {
 	err       error
 	wg        sync.WaitGroup
 	lastUsed  time.Time
+	busy      bool // a chunk is being teed
 }
 
 // Indirections for tests (no database there).
@@ -78,30 +80,169 @@ func newPreIndex(storeID, gcID string, fsize int64) *preIndex {
 	return &preIndex{storeID: storeID, gcID: gcID, fsize: fsize, ids: make([]string, (fsize+bs-1)/bs)}
 }
 
-// preIndexAfterWrite is called after a chunk [rstart, rend] has been written to tmpFile.
-func preIndexAfterWrite(repoID, tmpFile string, fsm *recvData) {
+// getPreIndex returns the background index state of tmpFile, creating it on first use; nil when the
+// upload is not eligible (encrypted library, unknown total size).
+func getPreIndex(repoID, tmpFile string, fsm *recvData) *preIndex {
 	preIndexOnce.Do(preIndexInit)
 	if fsm.fsize <= 0 || option.FixedBlockSize == 0 {
+		return nil
+	}
+	if v, ok := preIndexes.Load(tmpFile); ok {
+		return v.(*preIndex)
+	}
+	repo := repomgr.Get(repoID)
+	if repo == nil || repo.IsEncrypted {
+		return nil
+	}
+	gcID, err := preIndexGCID(repo.StoreID)
+	if err != nil {
+		return nil
+	}
+	p := newPreIndex(repo.StoreID, gcID, fsm.fsize)
+	if v, loaded := preIndexes.LoadOrStore(tmpFile, p); loaded {
+		p = v.(*preIndex)
+	}
+	return p
+}
+
+// blockTee writes a chunk to the temp file and, on the way, cuts the bytes into the upload's fixed
+// blocks and indexes each complete block from memory (no read-back). Bytes of an incomplete block at
+// the end of a chunk stay only in the temp file; the next chunk reads them back (at most one block).
+type blockTee struct {
+	w        io.Writer
+	p        *preIndex
+	tmpFile  string
+	bufStart int64 // absolute offset of buf[0]; a multiple of the block size
+	bp       *[]byte
+	n        int
+}
+
+func preIndexTee(repoID, tmpFile string, fsm *recvData, w io.Writer) *blockTee {
+	t := &blockTee{w: w}
+	p := getPreIndex(repoID, tmpFile, fsm)
+	if p == nil {
+		return t
+	}
+	bs := int64(option.FixedBlockSize)
+	p.mu.Lock()
+	if p.busy || p.err != nil || fsm.rstart < p.scheduled {
+		p.mu.Unlock()
+		return t
+	}
+	p.busy = true
+	p.lastUsed = time.Now()
+	p.mu.Unlock()
+	// Blocks already complete in the file but not yet indexed (e.g. state created mid-upload): read them back.
+	full := fsm.rstart / bs * bs
+	if full > p.scheduled {
+		p.schedule(tmpFile, full, false)
+	}
+	t.p, t.tmpFile, t.bufStart = p, tmpFile, full
+	t.bp = getBlockBuf(bs)
+	if tail := fsm.rstart - full; tail > 0 {
+		f, err := os.Open(tmpFile)
+		if err == nil {
+			var n int
+			n, err = f.ReadAt((*t.bp)[:tail], full)
+			f.Close()
+			if int64(n) != tail && err == nil {
+				err = io.ErrUnexpectedEOF
+			}
+		}
+		if err != nil {
+			t.fail(err)
+			return t
+		}
+		t.n = int(tail)
+	}
+	return t
+}
+
+func (t *blockTee) fail(err error) {
+	p := t.p
+	p.mu.Lock()
+	if p.err == nil {
+		p.err = err
+	}
+	p.busy = false
+	p.mu.Unlock()
+	if t.bp != nil {
+		putBlockBuf(t.bp)
+	}
+	t.p, t.bp = nil, nil
+}
+
+func (t *blockTee) Write(b []byte) (int, error) {
+	n, err := t.w.Write(b)
+	if t.p == nil {
+		return n, err
+	}
+	data := b[:n]
+	buf := *t.bp
+	for len(data) > 0 {
+		c := copy(buf[t.n:], data)
+		t.n += c
+		data = data[c:]
+		if t.n == len(buf) {
+			t.dispatch()
+			if t.p == nil {
+				break
+			}
+			buf = *t.bp
+		}
+	}
+	return n, err
+}
+
+// dispatch indexes the full buffer in the background and starts a new one.
+func (t *blockTee) dispatch() {
+	p, bs := t.p, int64(option.FixedBlockSize)
+	idx := t.bufStart / bs
+	if idx >= int64(len(p.ids)) {
+		t.fail(fmt.Errorf("chunk data beyond the declared file size"))
 		return
 	}
-	var p *preIndex
-	if v, ok := preIndexes.Load(tmpFile); ok {
-		p = v.(*preIndex)
-	} else {
-		repo := repomgr.Get(repoID)
-		if repo == nil || repo.IsEncrypted {
-			return
-		}
-		gcID, err := preIndexGCID(repo.StoreID)
+	bp := t.bp
+	p.wg.Add(1)
+	preIndexSem <- struct{}{} // back-pressure: at most cap(preIndexSem) blocks in flight
+	go func() {
+		defer p.wg.Done()
+		defer func() { <-preIndexSem }()
+		defer putBlockBuf(bp)
+		id, err := writeChunk(p.storeID, *bp, bs, nil)
+		p.mu.Lock()
+		defer p.mu.Unlock()
 		if err != nil {
+			if p.err == nil {
+				p.err = err
+			}
 			return
 		}
-		p = newPreIndex(repo.StoreID, gcID, fsm.fsize)
-		if v, loaded := preIndexes.LoadOrStore(tmpFile, p); loaded {
-			p = v.(*preIndex)
-		}
+		p.ids[idx] = id
+	}()
+	t.bufStart += bs
+	t.n = 0
+	t.bp = getBlockBuf(bs)
+}
+
+// abort and done end the chunk: blocks completed so far stay indexed; the incomplete tail is left
+// to the next chunk (or to preIndexFinish).
+func (t *blockTee) abort() { t.done() }
+
+func (t *blockTee) done() {
+	if t.p == nil {
+		return
 	}
-	p.schedule(tmpFile, fsm.rend+1, false)
+	p := t.p
+	p.mu.Lock()
+	if t.bufStart > p.scheduled {
+		p.scheduled = t.bufStart
+	}
+	p.busy = false
+	p.lastUsed = time.Now()
+	p.mu.Unlock()
+	putBlockBuf(t.bp)
+	t.p, t.bp = nil, nil
 }
 
 // schedule queues block jobs for the complete blocks in [p.scheduled, written); with final, also the
