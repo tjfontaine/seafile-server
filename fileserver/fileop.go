@@ -3778,36 +3778,49 @@ func postBlocks(repoID, user string, fsm *recvData) *appError {
 
 func indexRawBlocks(repoID string, blockIDs []string, fileHeaders []*multipart.FileHeader) error {
 	for i, handler := range fileHeaders {
-		var buf bytes.Buffer
-		f, err := handler.Open()
-		if err != nil {
-			err := fmt.Errorf("failed to open file for read: %v", err)
-			return err
-		}
-		_, err = buf.ReadFrom(f)
-		f.Close()
-		if err != nil {
-			err := fmt.Errorf("failed to read block: %v", err)
-			return err
-		}
-		checkSum := sha1.Sum(buf.Bytes())
-		blkID := hex.EncodeToString(checkSum[:])
-		if blkID != blockIDs[i] {
-			err := fmt.Errorf("block id %s:%s doesn't match content", blkID, blockIDs[i])
-			return err
-		}
-
-		if exists, err := blockmgr.Exists(repoID, blkID); err == nil && exists {
-			continue
-		}
-
-		err = blockmgr.Write(repoID, blkID, &buf)
-		if err != nil {
-			err := fmt.Errorf("failed to write block: %s/%s: %v", repoID, blkID, err)
+		if err := indexRawBlock(repoID, blockIDs[i], handler); err != nil {
 			return err
 		}
 	}
 
+	return nil
+}
+
+// indexRawBlock reads one uploaded block into a pooled buffer of its known
+// size (instead of a bytes.Buffer grown by doubling), checks its id and
+// writes it.
+func indexRawBlock(repoID, blockID string, handler *multipart.FileHeader) error {
+	bp := getBlockBuf(handler.Size)
+	defer putBlockBuf(bp)
+	buf := *bp
+
+	f, err := handler.Open()
+	if err != nil {
+		err := fmt.Errorf("failed to open file for read: %v", err)
+		return err
+	}
+	_, err = io.ReadFull(f, buf)
+	f.Close()
+	if err != nil {
+		err := fmt.Errorf("failed to read block: %v", err)
+		return err
+	}
+	checkSum := sha1Chunked(buf)
+	blkID := hex.EncodeToString(checkSum[:])
+	if blkID != blockID {
+		err := fmt.Errorf("block id %s:%s doesn't match content", blkID, blockID)
+		return err
+	}
+
+	if exists, err := blockmgr.Exists(repoID, blkID); err == nil && exists {
+		return nil
+	}
+
+	err = blockmgr.Write(repoID, blkID, bytes.NewReader(buf))
+	if err != nil {
+		err := fmt.Errorf("failed to write block: %s/%s: %v", repoID, blkID, err)
+		return err
+	}
 	return nil
 }
 
