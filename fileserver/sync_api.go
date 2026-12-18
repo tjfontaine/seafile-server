@@ -877,9 +877,7 @@ func getBlockInfo(rsp http.ResponseWriter, r *http.Request) *appError {
 		return &appError{err, "", http.StatusInternalServerError}
 	}
 
-	blockLen := fmt.Sprintf("%d", blockSize)
-	rsp.Header().Set("Content-Length", blockLen)
-	if err := blockmgr.Read(storeID, blockID, rsp); err != nil {
+	if err := serveBlock(rsp, r, storeID, blockID, blockSize); err != nil {
 		if !isNetworkErr(err) {
 			log.Errorf("failed to read block %s: %v", blockID, err)
 		}
@@ -887,6 +885,26 @@ func getBlockInfo(rsp http.ResponseWriter, r *http.Request) *appError {
 	}
 
 	sendStatisticMsg(storeID, user, "sync-file-download", uint64(blockSize))
+	return nil
+}
+
+// serveBlock sends a block. A request with a Range header (a client resuming an interrupted block
+// download) gets just that part: blocks are at most a few MiB, so the block is read into memory and
+// served with http.ServeContent, which also answers 416 for a range past the end. Without Range the
+// block is streamed as before.
+func serveBlock(rsp http.ResponseWriter, r *http.Request, storeID, blockID string, blockSize int64) error {
+	if r.Header.Get("Range") == "" {
+		rsp.Header().Set("Content-Length", fmt.Sprintf("%d", blockSize))
+		return blockmgr.Read(storeID, blockID, rsp)
+	}
+	var buf bytes.Buffer
+	buf.Grow(int(blockSize))
+	if err := blockmgr.Read(storeID, blockID, &buf); err != nil {
+		rsp.WriteHeader(http.StatusInternalServerError)
+		return err
+	}
+	rsp.Header().Set("Content-Type", "application/octet-stream")
+	http.ServeContent(rsp, r, "", time.Time{}, bytes.NewReader(buf.Bytes()))
 	return nil
 }
 
