@@ -3309,7 +3309,14 @@ func doUpdate(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bo
 		headID = headIDs[0]
 	}
 
-	if err := putFile(rsp, r, repoID, parentDir, user, fileName, fsm, headID, lastModify, isAjax); err != nil {
+	// expected_file_id: the version the client edited. When given, the update only goes ahead if the
+	// file still has that id, checked again atomically at commit time (409 otherwise).
+	expectedFileID := strings.TrimSpace(r.FormValue("expected_file_id"))
+	if expectedFileID != "" && !utils.IsObjectIDValid(expectedFileID) {
+		return &appError{nil, "Invalid expected_file_id.\n", http.StatusBadRequest}
+	}
+
+	if err := putFile(rsp, r, repoID, parentDir, user, fileName, fsm, headID, lastModify, isAjax, expectedFileID); err != nil {
 		return err
 	}
 
@@ -3319,7 +3326,16 @@ func doUpdate(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bo
 	return nil
 }
 
-func putFile(rsp http.ResponseWriter, r *http.Request, repoID, parentDir, user, fileName string, fsm *recvData, headID string, lastModify int64, isAjax bool) *appError {
+// versionConflict answers 409 with the file id the server has now, so the client can keep both copies.
+// The id goes in the X-Seafile-Current-File-Id header and at the end of the message: the
+// upload handlers wrap messages as {"error": "..."} without escaping, so the message stays plain.
+func versionConflict(rsp http.ResponseWriter, current string) *appError {
+	rsp.Header().Set("X-Seafile-Current-File-Id", current)
+	msg := "file changed on the server; current_file_id=" + current
+	return &appError{nil, msg, http.StatusConflict}
+}
+
+func putFile(rsp http.ResponseWriter, r *http.Request, repoID, parentDir, user, fileName string, fsm *recvData, headID string, lastModify int64, isAjax bool, expectedFileID string) *appError {
 	files := fsm.files
 	repo := repomgr.Get(repoID)
 	if repo == nil {
@@ -3358,6 +3374,14 @@ func putFile(rsp http.ResponseWriter, r *http.Request, repoID, parentDir, user, 
 	if !exist {
 		msg := "File does not exist.\n"
 		return &appError{nil, msg, seafHTTPResNotExists}
+	}
+
+	// Cheap early check before indexing any content; repeated at commit time below.
+	if expectedFileID != "" {
+		cur, _, _ := fsmgr.GetObjIDByPath(repo.StoreID, headCommit.RootID, filepath.Join(parentDir, fileName))
+		if cur != expectedFileID {
+			return versionConflict(rsp, cur)
+		}
 	}
 
 	var cryptKey *seafileCrypt
@@ -3434,6 +3458,45 @@ func putFile(rsp http.ResponseWriter, r *http.Request, repoID, parentDir, user, 
 	mode := (syscall.S_IFREG | 0644)
 	newDent := fsmgr.NewDirent(fileID, fileName, uint32(mode), mtime, user, size)
 
+	desc := fmt.Sprintf("Modified \"%s\"", fileName)
+	if expectedFileID != "" {
+		// Commit without the automatic merge: if the branch moved, re-read the head and go again only
+		// while the file still has the expected id. Unrelated changes elsewhere in the library don't
+		// cause a conflict; a change to this file does.
+		for attempt := 0; ; attempt++ {
+			cur, _, _ := fsmgr.GetObjIDByPath(repo.StoreID, headCommit.RootID, fullPath)
+			if cur != expectedFileID {
+				return versionConflict(rsp, cur)
+			}
+			var names []string
+			rootID, err := doPostMultiFiles(repo, headCommit.RootID, canonPath, []*fsmgr.SeafDirent{newDent}, user, true, &names)
+			if err != nil {
+				err := fmt.Errorf("failed to put file %s to %s in repo %s: %v", fileName, canonPath, repo.ID, err)
+				return &appError{err, "", http.StatusInternalServerError}
+			}
+			_, err = genNewCommit(repo, headCommit, rootID, user, desc, false, gcID, true)
+			if err == nil {
+				break
+			}
+			if errors.Is(err, ErrGCConflict) {
+				return &appError{nil, "GC Conflict.\n", http.StatusConflict}
+			}
+			if !errors.Is(err, ErrConflict) || attempt >= 4 {
+				err := fmt.Errorf("failed to generate new commit: %v", err)
+				return &appError{err, "", http.StatusInternalServerError}
+			}
+			fresh := repomgr.Get(repo.ID)
+			if fresh == nil {
+				return &appError{fmt.Errorf("failed to get repo %s", repo.ID), "", http.StatusInternalServerError}
+			}
+			repo = fresh
+			if headCommit, err = commitmgr.Load(repo.ID, repo.HeadCommitID); err != nil {
+				return &appError{fmt.Errorf("failed to get head commit for repo %s", repo.ID), "", http.StatusInternalServerError}
+			}
+		}
+		return writeUpdateResult(rsp, repo, fileName, fileID, size, isAjax)
+	}
+
 	var names []string
 	rootID, err := doPostMultiFiles(repo, headCommit.RootID, canonPath, []*fsmgr.SeafDirent{newDent}, user, true, &names)
 	if err != nil {
@@ -3441,7 +3504,6 @@ func putFile(rsp http.ResponseWriter, r *http.Request, repoID, parentDir, user, 
 		return &appError{err, "", http.StatusInternalServerError}
 	}
 
-	desc := fmt.Sprintf("Modified \"%s\"", fileName)
 	_, err = genNewCommit(repo, headCommit, rootID, user, desc, true, gcID, true)
 	if err != nil {
 		if errors.Is(err, ErrGCConflict) {
@@ -3466,6 +3528,21 @@ func putFile(rsp http.ResponseWriter, r *http.Request, repoID, parentDir, user, 
 
 	go mergeVirtualRepoPool.AddTask(repo.ID)
 
+	return nil
+}
+
+func writeUpdateResult(rsp http.ResponseWriter, repo *repomgr.Repo, fileName, fileID string, size int64, isAjax bool) *appError {
+	if isAjax {
+		retJSON, err := formatUpdateJSONRet(fileName, fileID, size)
+		if err != nil {
+			return &appError{fmt.Errorf("failed to format json data"), "", http.StatusInternalServerError}
+		}
+		rsp.Header().Set("Content-Type", "application/json; charset=utf-8")
+		rsp.Write(retJSON)
+	} else {
+		rsp.Write([]byte(fileID))
+	}
+	go mergeVirtualRepoPool.AddTask(repo.ID)
 	return nil
 }
 
