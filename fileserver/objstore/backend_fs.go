@@ -164,10 +164,10 @@ func (b *fsBackend) exists(repoID string, objID string) (bool, error) {
 	path := path.Join(b.objDir, repoID, objID[:2], objID[2:])
 	_, err := os.Stat(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return false, err
-		}
-		return true, err
+		// Any error (not found, EACCES, EIO) means the object cannot be relied on: report it
+		// absent with the error. Upstream reported true for errors other than not-found, so an
+		// unreadable block counted as present for dedup and for clients' check-blocks.
+		return false, err
 	}
 	return true, nil
 }
