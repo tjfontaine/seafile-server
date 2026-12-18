@@ -438,12 +438,13 @@ populate_gc_index_for_repo (GCData *data, SeafDBTrans *trans)
                                                             data,
                                                             FALSE);
             data->traverse_base_commit = FALSE;
-            seaf_virtual_repo_info_free (vinfo);
             if (!res) {
                 seaf_warning ("Failed to traverse base commit %s for virtual repo %s.\n", vinfo->base_commit, repo_id);
+                seaf_virtual_repo_info_free (vinfo);
                 string_list_free (vrepo_ids);
                 return -1;
             }
+            seaf_virtual_repo_info_free (vinfo);
         }
         string_list_free (vrepo_ids);
     }
@@ -734,7 +735,7 @@ gc_v1_repo (SeafRepo *repo, int dry_run, int online, int verbose, int rm_fs)
     guint64 reachable_blocks = 0;
     gint64 removed_fs = 0;
     gint64 ret;
-    GCData *data;
+    GCData *data = NULL;
     SeafDBTrans *trans = NULL;
 
     ret = seaf_block_manager_foreach_block (seaf->block_mgr,
@@ -822,8 +823,11 @@ gc_v1_repo (SeafRepo *repo, int dry_run, int online, int verbose, int rm_fs)
 
     if (online) {
         trans = seaf_db_begin_transaction (seaf->db);
-        if (!trans)
+        if (!trans) {
+            seaf_warning ("GC: Failed to begin transaction for repo %.8s, stop gc.\n", repo->id);
+            ret = -1;
             goto out;
+        }
     }
 
     ret = populate_gc_index_for_repo_for_new_commits (data, trans);
