@@ -1302,7 +1302,10 @@ func checkPermission(repoID, user, op string, skipCache bool) *appError {
 	var info *permInfo
 	if !skipCache {
 		if value, ok := permCache.Load(fmt.Sprintf("%s:%s:%s", repoID, user, op)); ok {
-			info = value.(*permInfo)
+			// An expired entry is a miss (upstream used it until the 5-min sweep).
+			if v := value.(*permInfo); authCacheFresh(v.expireTime) {
+				info = v
+			}
 		}
 	}
 	if info != nil {
@@ -1329,7 +1332,7 @@ func checkPermission(repoID, user, op string, skipCache bool) *appError {
 		}
 		info = new(permInfo)
 		info.perm = perm
-		info.expireTime = time.Now().Unix() + permExpireTime
+		info.expireTime = time.Now().Unix() + option.SyncAuthCacheTTL
 		permCache.Store(fmt.Sprintf("%s:%s:%s", repoID, user, op), info)
 		return nil
 	}
@@ -1349,7 +1352,9 @@ func validateToken(r *http.Request, repoID string, skipCache bool) (string, *app
 
 	if !skipCache {
 		if value, ok := tokenCache.Load(token); ok {
-			if info, ok := value.(*tokenInfo); ok {
+			// An expired entry is a miss, so a revoked token stops working within
+			// sync_auth_cache_ttl seconds instead of up to 2 h.
+			if info, ok := value.(*tokenInfo); ok && authCacheFresh(info.expireTime) {
 				if info.repoID != repoID {
 					msg := "Invalid token"
 					return "", &appError{nil, msg, http.StatusForbidden}
@@ -1361,7 +1366,7 @@ func validateToken(r *http.Request, repoID string, skipCache bool) (string, *app
 
 	email, err := repomgr.GetEmailByToken(repoID, token)
 	if err != nil {
-		log.Errorf("Failed to get email by token %s: %v", token, err)
+		log.Errorf("Failed to get email by token %.8s...: %v", token, err) // never log a whole token
 		tokenCache.Delete(token)
 		return email, &appError{err, "", http.StatusInternalServerError}
 	}
@@ -1373,7 +1378,7 @@ func validateToken(r *http.Request, repoID string, skipCache bool) (string, *app
 
 	info := new(tokenInfo)
 	info.email = email
-	info.expireTime = time.Now().Unix() + tokenExpireTime
+	info.expireTime = time.Now().Unix() + option.SyncAuthCacheTTL
 	info.repoID = repoID
 	tokenCache.Store(token, info)
 
@@ -1629,4 +1634,9 @@ func collectDirIDs(ctx context.Context, baseDir string, dirs []*fsmgr.SeafDirent
 	}
 
 	return nil
+}
+
+// authCacheFresh reports whether a token or permission cache entry may still be used.
+func authCacheFresh(expireTime int64) bool {
+	return expireTime > time.Now().Unix()
 }
