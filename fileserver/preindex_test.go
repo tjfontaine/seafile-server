@@ -6,181 +6,297 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/haiwen/seafile-server/fileserver/blockmgr"
 )
 
-// Simulates a resumable upload in uneven chunks: background ids must equal upstream's fixed blocks.
-func TestPreIndexMatchesFixedBlocks(t *testing.T) {
+const tbs = 1 << 23
+
+type upTest struct {
+	t       *testing.T
+	data    []byte
+	tmp     string
+	gotIDs  []string
+	gc      string
+	elig    bool
+	dataDir string
+}
+
+func newUpTest(t *testing.T, size int) *upTest {
 	blkbufSetup(t)
 	preIndexOnce.Do(preIndexInit)
-	bs := 1 << 23
-	data := make([]byte, 5*bs+3<<20+11)
-	rand.Read(data)
-	tmp := filepath.Join(t.TempDir(), "upload")
-	f, err := os.Create(tmp)
-	if err != nil {
+	u := &upTest{t: t, data: make([]byte, size), gc: "gc-1", elig: true}
+	rand.Read(u.data)
+	u.tmp = filepath.Join(t.TempDir(), "upload")
+	if err := os.WriteFile(u.tmp, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	gc := "gc-1"
-	preIndexGCID = func(string) (string, error) { return gc, nil }
-	var gotIDs []string
+	preIndexGCID = func(string) (string, error) { return u.gc, nil }
+	preIndexGetRepo = func(string) (string, bool) { return blkbufTestRepo, u.elig }
 	preIndexWriteFile = func(store string, ver int, size int64, ids []string) (string, error) {
-		gotIDs = ids
+		u.gotIDs = ids
 		return "seafile-id", nil
 	}
-	p := newPreIndex(blkbufTestRepo, gc, int64(len(data)))
-	preIndexes.Store(tmp, p)
-	// chunks not aligned to blocks
-	for off := 0; off < len(data); {
-		end := off + 5<<20 + 333
-		if end > len(data) {
-			end = len(data)
-		}
-		f.Write(data[off:end])
-		if end < len(data) {
-			p.schedule(tmp, int64(end), false)
-		}
-		off = end
+	t.Cleanup(func() { preIndexes.Delete(u.tmp) })
+	return u
+}
+
+// chunk sends data[off:end] as one Content-Range chunk, in odd-sized writes, through a chunkReceiver.
+// cut > 0 stops after that many bytes (a request cut off mid-chunk).
+func (u *upTest) chunk(off, end, cut int) error {
+	fsm := &recvData{rstart: int64(off), rend: int64(end - 1), fsize: int64(len(u.data))}
+	f, err := os.OpenFile(u.tmp, os.O_RDWR, 0)
+	if err != nil {
+		return err
 	}
-	f.Close()
-	id, size, ok := preIndexFinish(context.Background(), tmp, 1)
-	if !ok || id != "seafile-id" || size != int64(len(data)) {
-		t.Fatalf("finish: ok=%v id=%s size=%d", ok, id, size)
+	defer f.Close()
+	if fi, _ := f.Stat(); fi.Size() != int64(off) {
+		u.t.Fatalf("chunk at %d but temp file size %d", off, fi.Size())
+	}
+	rcv, appErr := newChunkReceiver("repo", u.tmp, fsm, f)
+	if appErr != nil {
+		return appErr.Error
+	}
+	stop := end
+	if cut > 0 {
+		stop = off + cut
+	}
+	for p := off; p < stop; {
+		q := p + 100003
+		if q > stop {
+			q = stop
+		}
+		if _, err := rcv.Write(u.data[p:q]); err != nil {
+			rcv.end()
+			return err
+		}
+		p = q
+	}
+	return rcv.end()
+}
+
+func (u *upTest) send(chunk int) {
+	for off := 0; off < len(u.data); off += chunk {
+		end := off + chunk
+		if end > len(u.data) {
+			end = len(u.data)
+		}
+		if err := u.chunk(off, end, 0); err != nil {
+			u.t.Fatalf("chunk at %d: %v", off, err)
+		}
+	}
+}
+
+func (u *upTest) checkFinish() {
+	fi, err := os.Stat(u.tmp)
+	if err != nil || fi.Size() != int64(len(u.data)) {
+		u.t.Fatalf("temp file size: %v %v", fi, err)
+	}
+	id, size, ok, err := preIndexFinish(context.Background(), u.tmp, 1)
+	if err != nil || !ok || id != "seafile-id" || size != int64(len(u.data)) {
+		u.t.Fatalf("finish: ok=%v err=%v size=%d", ok, err, size)
 	}
 	var got bytes.Buffer
-	for i, bid := range gotIDs {
-		end := (i + 1) * bs
-		if end > len(data) {
-			end = len(data)
+	for i, bid := range u.gotIDs {
+		end := (i + 1) * tbs
+		if end > len(u.data) {
+			end = len(u.data)
 		}
-		sum := sha1.Sum(data[i*bs : end])
+		sum := sha1.Sum(u.data[i*tbs : end])
 		if bid != hex.EncodeToString(sum[:]) {
-			t.Fatalf("block %d id %s", i, bid)
+			u.t.Fatalf("block %d id %s", i, bid)
 		}
 		if err := blockmgr.Read(blkbufTestRepo, bid, &got); err != nil {
+			u.t.Fatal(err)
+		}
+	}
+	if !bytes.Equal(got.Bytes(), u.data) {
+		u.t.Fatal("content differs")
+	}
+}
+
+func dropState(tmp string) {
+	if v, ok := preIndexes.LoadAndDelete(tmp); ok {
+		p := v.(*preIndex)
+		p.wg.Wait()
+		p.closeSidecar()
+	}
+}
+
+func TestChunkReceiverUnaligned(t *testing.T) {
+	u := newUpTest(t, 6*tbs+5<<20+3)
+	u.send(9<<20 + 77)
+	if !hasSidecar(u.tmp) {
+		t.Fatal("no sidecar")
+	}
+	u.checkFinish()
+}
+
+func TestChunkReceiverAligned64MiB(t *testing.T) {
+	u := newUpTest(t, 20*tbs+1234)
+	u.send(64 << 20)
+	u.checkFinish()
+}
+
+func TestChunkReceiverSingleChunk(t *testing.T) {
+	u := newUpTest(t, 3<<20)
+	u.send(64 << 20)
+	u.checkFinish()
+}
+
+// The fileserver restarts between chunks (state gone): rebuilt from the sidecar, with a torn line.
+func TestChunkReceiverRecovers(t *testing.T) {
+	u := newUpTest(t, 7*tbs+999)
+	chunk := 10 << 20
+	for off, n := 0, 0; off < len(u.data); off, n = off+chunk, n+1 {
+		end := off + chunk
+		if end > len(u.data) {
+			end = len(u.data)
+		}
+		if n == 2 || n == 4 {
+			dropState(u.tmp)
+			if n == 4 {
+				f, _ := os.OpenFile(sidecarPath(u.tmp), os.O_WRONLY|os.O_APPEND, 0)
+				f.WriteString("17 deadbe") // torn line
+				f.Close()
+			}
+		}
+		if err := u.chunk(off, end, 0); err != nil {
+			t.Fatalf("chunk %d: %v", n, err)
+		}
+	}
+	u.gc = "gc-2" // a GC ran, blocks still there: accepted
+	u.checkFinish()
+}
+
+// A request cut off mid-chunk: the client resumes at the temp file's new size.
+func TestChunkReceiverCutOff(t *testing.T) {
+	u := newUpTest(t, 5*tbs+77)
+	if err := u.chunk(0, 24<<20, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.chunk(24<<20, 48<<20, 13<<20+5); err != nil {
+		t.Fatal(err)
+	}
+	fi, _ := os.Stat(u.tmp)
+	resume := int(fi.Size())
+	if resume != 24<<20+13<<20+5 {
+		t.Fatalf("resume at %d", resume)
+	}
+	if err := u.chunk(resume, len(u.data), 0); err != nil {
+		t.Fatal(err)
+	}
+	u.checkFinish()
+}
+
+// A block removed (e.g. by GC) while the state was dropped: the upload must be reset, never indexed
+// from the temp file.
+func TestChunkReceiverBrokenAfterGC(t *testing.T) {
+	u := newUpTest(t, 4*tbs+5)
+	if err := u.chunk(0, 2*tbs+100, 0); err != nil {
+		t.Fatal(err)
+	}
+	dropState(u.tmp)
+	sum := sha1.Sum(u.data[:tbs])
+	id := hex.EncodeToString(sum[:])
+	removeBlockForTest(t, id)
+	err := u.chunk(2*tbs+100, len(u.data), 0)
+	var broken errUploadBroken
+	if !errors.As(err, &broken) {
+		t.Fatalf("want errUploadBroken, got %v", err)
+	}
+	if _, _, ok, err := preIndexFinish(context.Background(), u.tmp, 1); ok || err == nil {
+		t.Fatal("finish on a sparse upload without state must fail")
+	}
+}
+
+// GC ran and removed a block while the state stayed in memory: finish fails (reset), not falls back.
+func TestChunkReceiverFinishGCMissing(t *testing.T) {
+	u := newUpTest(t, 3*tbs+5)
+	u.send(16 << 20)
+	sum := sha1.Sum(u.data[:tbs])
+	id := hex.EncodeToString(sum[:])
+	removeBlockForTest(t, id)
+	u.gc = "gc-2"
+	if _, _, ok, err := preIndexFinish(context.Background(), u.tmp, 1); ok || err == nil {
+		t.Fatalf("want failure, ok=%v err=%v", ok, err)
+	}
+}
+
+// Encrypted library (not eligible): every byte goes to the temp file, the caller indexes it.
+func TestChunkReceiverIneligible(t *testing.T) {
+	u := newUpTest(t, 2*tbs+9)
+	u.elig = false
+	u.send(5 << 20)
+	got, _ := os.ReadFile(u.tmp)
+	if !bytes.Equal(got, u.data) || hasSidecar(u.tmp) {
+		t.Fatal("temp file must hold all data, no sidecar")
+	}
+	if _, _, ok, err := preIndexFinish(context.Background(), u.tmp, 1); ok || err != nil {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+}
+
+// An upload begun before this code (full data in the temp file, no state): continued sparse.
+func TestChunkReceiverMidUploadUpgrade(t *testing.T) {
+	u := newUpTest(t, 5*tbs+321)
+	first := 2*tbs + 4096
+	if err := os.WriteFile(u.tmp, u.data[:first], 0600); err != nil {
+		t.Fatal(err)
+	}
+	for off := first; off < len(u.data); off += 7 << 20 {
+		end := off + 7<<20
+		if end > len(u.data) {
+			end = len(u.data)
+		}
+		if err := u.chunk(off, end, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if !bytes.Equal(got.Bytes(), data) {
-		t.Fatal("content differs")
+	u.checkFinish()
+}
+
+func TestChunkReceiverRejectsOverlong(t *testing.T) {
+	u := newUpTest(t, tbs+5)
+	big := append(append([]byte(nil), u.data...), make([]byte, 2*tbs)...)
+	u.data = big
+	fsm := &recvData{rstart: 0, rend: int64(tbs + 4), fsize: int64(tbs + 5)}
+	f, _ := os.OpenFile(u.tmp, os.O_RDWR, 0)
+	defer f.Close()
+	rcv, appErr := newChunkReceiver("repo", u.tmp, fsm, f)
+	if appErr != nil {
+		t.Fatal(appErr.Error)
 	}
-	if _, ok := preIndexes.Load(tmp); ok {
-		t.Fatal("state not removed")
+	_, err := io.Copy(rcv, bytes.NewReader(big))
+	endErr := rcv.end()
+	if err == nil || !strings.Contains(err.Error(), "beyond") {
+		t.Fatalf("want an error for data beyond the declared size, got %v (end %v)", err, endErr)
 	}
 }
 
-func TestPreIndexFallsBack(t *testing.T) {
-	blkbufSetup(t)
-	preIndexOnce.Do(preIndexInit)
-	preIndexWriteFile = func(string, int, int64, []string) (string, error) { return "x", nil }
-	data := make([]byte, 3<<23)
-	rand.Read(data)
-	tmp := filepath.Join(t.TempDir(), "u")
-	os.WriteFile(tmp, data, 0600)
-	// GC ran in between
-	preIndexGCID = func(string) (string, error) { return "gc-2", nil }
-	p := newPreIndex(blkbufTestRepo, "gc-1", int64(len(data)))
-	preIndexes.Store(tmp, p)
-	p.schedule(tmp, int64(len(data)), false)
-	if _, _, ok := preIndexFinish(context.Background(), tmp, 1); ok {
-		t.Fatal("gc change must fall back")
-	}
-	// size mismatch (client declared a different total)
-	preIndexGCID = func(string) (string, error) { return "gc-1", nil }
-	p = newPreIndex(blkbufTestRepo, "gc-1", int64(len(data))+1)
-	preIndexes.Store(tmp, p)
-	if _, _, ok := preIndexFinish(context.Background(), tmp, 1); ok {
-		t.Fatal("size mismatch must fall back")
-	}
-	// no state (fileserver restarted mid-upload)
-	if _, _, ok := preIndexFinish(context.Background(), tmp, 1); ok {
-		t.Fatal("missing state must fall back")
-	}
-	// read error (temp file vanished)
-	p = newPreIndex(blkbufTestRepo, "gc-1", int64(len(data)))
-	preIndexes.Store(tmp+"-gone", p)
-	p.schedule(tmp+"-gone", int64(len(data)), false)
-	if _, _, ok := preIndexFinish(context.Background(), tmp+"-gone", 1); ok {
-		t.Fatal("index error must fall back")
-	}
-}
-
-// Chunks written through blockTee (in-memory indexing), including a state created mid-upload
-// (blocks already in the file are read back) and odd write sizes.
-func TestBlockTee(t *testing.T) {
-	blkbufSetup(t)
-	preIndexOnce.Do(preIndexInit)
-	bs := 1 << 23
-	data := make([]byte, 6*bs+5<<20+3)
-	rand.Read(data)
-	tmp := filepath.Join(t.TempDir(), "upload")
-	f, err := os.Create(tmp)
-	if err != nil {
-		t.Fatal(err)
-	}
-	preIndexGCID = func(string) (string, error) { return "g", nil }
-	var gotIDs []string
-	preIndexWriteFile = func(store string, ver int, size int64, ids []string) (string, error) {
-		gotIDs = ids
-		return "sf", nil
-	}
-	chunk := 9<<20 + 77
-	first := true
-	for off := 0; off < len(data); {
-		end := off + chunk
-		if end > len(data) {
-			end = len(data)
-		}
-		fsm := &recvData{rstart: int64(off), rend: int64(end - 1), fsize: int64(len(data))}
-		// state appears only at the second chunk: the first chunk's full block must be read back
-		if off > 0 && first {
-			preIndexes.Store(tmp, newPreIndex(blkbufTestRepo, "g", int64(len(data))))
-			first = false
-		}
-		var w io.Writer = f
-		var tee *blockTee
-		if !first {
-			tee = preIndexTee("repo", tmp, fsm, f)
-			w = tee
-		}
-		// odd-sized writes
-		for p := off; p < end; {
-			q := p + 100003
-			if q > end {
-				q = end
+// removeBlockForTest deletes a block file from the test block store (as a GC run would).
+func removeBlockForTest(t *testing.T, id string) {
+	t.Helper()
+	removed := false
+	filepath.Walk(os.TempDir(), func(p string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() && strings.Contains(p, blkbufTestRepo) &&
+			(filepath.Base(p) == id[2:] || filepath.Base(p) == id) {
+			if os.Remove(p) == nil {
+				removed = true
 			}
-			if _, err := w.Write(data[p:q]); err != nil {
-				t.Fatal(err)
-			}
-			p = q
 		}
-		if tee != nil {
-			tee.done()
-		}
-		off = end
+		return nil
+	})
+	if !removed {
+		t.Fatalf("block %s not found", id)
 	}
-	f.Close()
-	id, size, ok := preIndexFinish(context.Background(), tmp, 1)
-	if !ok || id != "sf" || size != int64(len(data)) {
-		t.Fatalf("finish: ok=%v size=%d", ok, size)
-	}
-	for i, bid := range gotIDs {
-		end := (i + 1) * bs
-		if end > len(data) {
-			end = len(data)
-		}
-		sum := sha1.Sum(data[i*bs : end])
-		if bid != hex.EncodeToString(sum[:]) {
-			t.Fatalf("block %d id %s", i, bid)
-		}
-		var got bytes.Buffer
-		if err := blockmgr.Read(blkbufTestRepo, bid, &got); err != nil || !bytes.Equal(got.Bytes(), data[i*bs:end]) {
-			t.Fatalf("block %d content: %v", i, err)
-		}
+	if ok, _ := blockmgr.Exists(blkbufTestRepo, id); ok {
+		t.Fatalf("block %s still exists", id)
 	}
 }

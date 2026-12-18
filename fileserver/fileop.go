@@ -1443,11 +1443,12 @@ func writeChunkToTmpFile(r *http.Request, fsm *recvData, formValue func(string) 
 		repomgr.AddUploadTmpFile(repoID, filePath, f.Name())
 		tmpFile = f.Name()
 	} else {
-		f, err = os.OpenFile(tmpFile, os.O_WRONLY, 0666)
+		f, err = os.OpenFile(tmpFile, os.O_RDWR, 0666)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				log.Warnf("upload temp file %s doesn't exist, remove record from db", tmpFile)
 				repomgr.DelUploadTmpFile(repoID, filePath)
+				os.Remove(sidecarPath(tmpFile))
 			}
 			return &appError{err, "Internal error.\n", http.StatusInternalServerError}
 		}
@@ -1468,17 +1469,24 @@ func writeChunkToTmpFile(r *http.Request, fsm *recvData, formValue func(string) 
 	}
 
 	defer f.Close()
-	_, err = f.Seek(fsm.rstart, 0)
+	rcv, appErr := newChunkReceiver(repoID, tmpFile, fsm, f)
+	if appErr != nil {
+		var broken errUploadBroken
+		if errors.As(appErr.Error, &broken) {
+			log.Warnf("resetting upload %s: %v", tmpFile, appErr.Error)
+			preIndexReset(repoID, filePath, tmpFile)
+		}
+		return appErr
+	}
+	_, err = io.Copy(rcv, src)
+	if endErr := rcv.end(); endErr != nil {
+		log.Warnf("resetting upload %s: %v", tmpFile, endErr)
+		preIndexReset(repoID, filePath, tmpFile)
+		return &appError{endErr, "Internal error.\n", http.StatusInternalServerError}
+	}
 	if err != nil {
 		return &appError{err, "Internal error.\n", http.StatusInternalServerError}
 	}
-	tee := preIndexTee(repoID, tmpFile, fsm, f)
-	_, err = io.Copy(tee, src)
-	if err != nil {
-		tee.abort()
-		return &appError{err, "Internal error.\n", http.StatusInternalServerError}
-	}
-	tee.done()
 
 	return nil
 }
@@ -1687,7 +1695,13 @@ func clearTmpFile(fsm *recvData, parentDir string) {
 		filePath := filepath.Join("/", parentDir, fsm.fileNames[0])
 		tmpFile, err := repomgr.GetUploadTmpFile(fsm.repoID, filePath)
 		if err == nil && tmpFile != "" {
+			if v, ok := preIndexes.LoadAndDelete(tmpFile); ok {
+				p := v.(*preIndex)
+				p.wg.Wait()
+				p.closeSidecar()
+			}
 			os.Remove(tmpFile)
+			os.Remove(sidecarPath(tmpFile))
 		}
 		repomgr.DelUploadTmpFile(fsm.repoID, filePath)
 	}
@@ -1867,7 +1881,10 @@ func postMultiFiles(rsp http.ResponseWriter, r *http.Request, repoID, parentDir,
 	var sizes []int64
 	if fsm.rstart >= 0 {
 		for _, filePath := range files {
-			if id, size, ok := preIndexFinish(r.Context(), filePath, repo.Version); ok && cryptKey == nil {
+			if id, size, ok, err := preIndexFinish(r.Context(), filePath, repo.Version); err != nil {
+				os.Remove(sidecarPath(filePath)) // clearTmpFile removes the temp file and its record
+				return &appError{err, "Internal error.\n", http.StatusInternalServerError}
+			} else if ok {
 				ids = append(ids, id)
 				sizes = append(sizes, size)
 				continue
@@ -3363,7 +3380,10 @@ func putFile(rsp http.ResponseWriter, r *http.Request, repoID, parentDir, user, 
 	if fsm.rstart >= 0 {
 		filePath := files[0]
 		id, fileSize, err := "", int64(0), error(nil)
-		if pid, psize, ok := preIndexFinish(r.Context(), filePath, repo.Version); ok && cryptKey == nil {
+		if pid, psize, ok, perr := preIndexFinish(r.Context(), filePath, repo.Version); perr != nil {
+			os.Remove(sidecarPath(filePath)) // clearTmpFile removes the temp file and its record
+			return &appError{perr, "Internal error.\n", http.StatusInternalServerError}
+		} else if ok {
 			id, fileSize = pid, psize
 		} else {
 			id, fileSize, err = indexBlocks(r.Context(), repo.StoreID, repo.Version, filePath, nil, cryptKey)
