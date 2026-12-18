@@ -422,13 +422,22 @@ populate_gc_index_for_repo (GCData *data, SeafDBTrans *trans)
         GList *vrepo_ids = NULL, *ptr;
         char *repo_id = NULL;
         SeafVirtRepo *vinfo = NULL;
-        vrepo_ids = seaf_repo_manager_get_virtual_repo_ids_by_origin (seaf->repo_mgr,
-                                                                      repo->id);
+        gboolean db_err = FALSE;
+        /* A database error must not read as "no sub-libraries": their base
+         * commits would go unmarked and GC would delete objects they need. */
+        vrepo_ids = seaf_repo_manager_get_virtual_repo_ids_by_origin_ex (seaf->repo_mgr,
+                                                                         repo->id, &db_err);
+        if (db_err) {
+            seaf_warning ("Failed to list virtual repos of repo %.8s, stop gc.\n", repo->id);
+            return -1;
+        }
         for (ptr = vrepo_ids; ptr; ptr = ptr->next) {
             repo_id = ptr->data;
             vinfo = seaf_repo_manager_get_virtual_repo_info (seaf->repo_mgr, repo_id);
             if (!vinfo) {
-                continue;
+                seaf_warning ("Failed to get virtual repo info of %s, stop gc.\n", repo_id);
+                string_list_free (vrepo_ids);
+                return -1;
             }
             data->traverse_base_commit = TRUE;
             res = seaf_commit_manager_traverse_commit_tree (seaf->commit_mgr,
@@ -688,9 +697,14 @@ populate_gc_index_for_virtual_repos (SeafRepo *repo,
     gint64 scan_ret = 0;
     gint64 ret = 0;
     GCData *data;
+    gboolean db_err = FALSE;
 
-    vrepo_ids = seaf_repo_manager_get_virtual_repo_ids_by_origin (seaf->repo_mgr,
-                                                                  repo->id);
+    vrepo_ids = seaf_repo_manager_get_virtual_repo_ids_by_origin_ex (seaf->repo_mgr,
+                                                                     repo->id, &db_err);
+    if (db_err) {
+        seaf_warning ("Failed to list virtual repos of repo %.8s, stop gc.\n", repo->id);
+        return -1;
+    }
     for (ptr = vrepo_ids; ptr; ptr = ptr->next) {
         repo_id = ptr->data;
         vrepo = seaf_repo_manager_get_repo (seaf->repo_mgr, repo_id);
@@ -1020,8 +1034,16 @@ delete_garbaged_repos (int dry_run, int thread_num)
             continue;
         }
 
-        /* Confirm repo doesn't exist before removing blocks. */
-        if (!seaf_repo_manager_repo_exists (seaf->repo_mgr, repo_id)) {
+        /* Confirm repo doesn't exist before removing blocks. A database error
+         * must not read as "doesn't exist": that would delete a live library's
+         * commits, fs objects and blocks. */
+        gboolean db_err = FALSE;
+        gboolean exists = seaf_repo_manager_repo_exists_ex (seaf->repo_mgr, repo_id, &db_err);
+        if (db_err) {
+            seaf_warning ("Failed to check whether repo %s exists, skip it.\n", repo_id);
+            continue;
+        }
+        if (!exists) {
             if (!dry_run) {
                 seaf_message ("Start to GC deleted repo %s.\n", repo_id);
                 // Remove commit

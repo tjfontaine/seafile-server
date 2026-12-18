@@ -309,6 +309,14 @@ seaf_repo_manager_repo_exists (SeafRepoManager *manager, const gchar *id)
     return repo_exists_in_db (manager->seaf->db, id);
 }
 
+gboolean
+seaf_repo_manager_repo_exists_ex (SeafRepoManager *manager, const gchar *id,
+                                  gboolean *db_err)
+{
+    *db_err = FALSE;
+    return repo_exists_in_db_ex (manager->seaf->db, id, db_err);
+}
+
 static void
 load_repo_commit (SeafRepoManager *manager,
                   SeafRepo *repo,
@@ -685,6 +693,28 @@ seaf_repo_manager_get_virtual_repo_ids_by_origin (SeafRepoManager *mgr,
               origin_repo);
     if (seaf_db_foreach_selected_row (mgr->seaf->db, sql, 
                                       collect_virtual_repo_ids, &ret) < 0) {
+        return NULL;
+    }
+
+    return g_list_reverse (ret);
+}
+
+GList *
+seaf_repo_manager_get_virtual_repo_ids_by_origin_ex (SeafRepoManager *mgr,
+                                                     const char *origin_repo,
+                                                     gboolean *db_err)
+{
+    GList *ret = NULL;
+    char sql[256];
+
+    *db_err = FALSE;
+    snprintf (sql, 256,
+              "SELECT repo_id FROM VirtualRepo WHERE origin_repo='%s'",
+              origin_repo);
+    if (seaf_db_foreach_selected_row (mgr->seaf->db, sql,
+                                      collect_virtual_repo_ids, &ret) < 0) {
+        string_list_free (ret);
+        *db_err = TRUE;
         return NULL;
     }
 

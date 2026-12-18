@@ -109,6 +109,12 @@ seaf_repo_manager_get_repo_ex (SeafRepoManager *manager, const gchar *id);
 gboolean
 seaf_repo_manager_repo_exists (SeafRepoManager *manager, const gchar *id);
 
+/* As seaf_repo_manager_repo_exists, but a database error sets *db_err instead
+ * of reading as "does not exist". */
+gboolean
+seaf_repo_manager_repo_exists_ex (SeafRepoManager *manager, const gchar *id,
+                                  gboolean *db_err);
+
 GList* 
 seaf_repo_manager_get_repo_list (SeafRepoManager *mgr,
                                  int start, int limit,
@@ -159,6 +165,13 @@ seaf_virtual_repo_info_free (SeafVirtRepo *vinfo);
 GList *
 seaf_repo_manager_get_virtual_repo_ids_by_origin (SeafRepoManager *mgr,
                                                   const char *origin_repo);
+
+/* As above, but a database error sets *db_err instead of reading as "no
+ * virtual repos". */
+GList *
+seaf_repo_manager_get_virtual_repo_ids_by_origin_ex (SeafRepoManager *mgr,
+                                                     const char *origin_repo,
+                                                     gboolean *db_err);
 
 GList *
 seaf_repo_manager_list_garbage_repos (SeafRepoManager *mgr);
