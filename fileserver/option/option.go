@@ -43,6 +43,9 @@ var (
 	// SyncAuthCacheTTL: seconds a sync token or permission check is cached (this branch;
 	// upstream hard-codes 7200, so a revoked token or share kept working for up to 2 h).
 	SyncAuthCacheTTL int64
+	// FsyncObjects: fsync every stored object (block, fs object, commit) and its directory before
+	// it can be referenced ([fileserver] fsync_objects, default true; upstream never fsyncs).
+	FsyncObjects bool
 
 	// general options
 	CloudMode bool
@@ -112,6 +115,7 @@ func initDefaultOptions() {
 	FsCacheLimit = 4 << 30
 	VerifyClientBlocks = true
 	SyncAuthCacheTTL = 60
+	FsyncObjects = true
 	FsIdListRequestTimeout = -1
 	DBOpTimeout = 60 * time.Second
 	RedisHost = "127.0.0.1"
@@ -244,6 +248,11 @@ func parseFileServerSection(section *ini.Section) {
 	}
 	if key, err := section.GetKey("verify_client_blocks_after_sync"); err == nil {
 		VerifyClientBlocks, _ = key.Bool()
+	}
+	if key, err := section.GetKey("fsync_objects"); err == nil {
+		if v, err := key.Bool(); err == nil {
+			FsyncObjects = v
+		}
 	}
 	if key, err := section.GetKey("sync_auth_cache_ttl"); err == nil {
 		if v, err := key.Int64(); err == nil && v >= 0 {

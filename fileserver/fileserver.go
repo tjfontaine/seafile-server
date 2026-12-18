@@ -23,6 +23,7 @@ import (
 	"github.com/haiwen/seafile-server/fileserver/commitmgr"
 	"github.com/haiwen/seafile-server/fileserver/fsmgr"
 	"github.com/haiwen/seafile-server/fileserver/metrics"
+	"github.com/haiwen/seafile-server/fileserver/objstore"
 	"github.com/haiwen/seafile-server/fileserver/option"
 	"github.com/haiwen/seafile-server/fileserver/repomgr"
 	"github.com/haiwen/seafile-server/fileserver/searpc"
@@ -265,6 +266,7 @@ func main() {
 	blockmgr.Init(centralDir, dataDir)
 
 	commitmgr.Init(centralDir, dataDir)
+	objstore.SetDurable(option.FsyncObjects)
 
 	share.Init(ccnetDB, seafileDB, option.GroupTableName, option.CloudMode)
 

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"sync"
+	"sync/atomic"
 )
 
 // writeBufSize is the size of the writes to an object's temp file when the
@@ -80,6 +81,8 @@ func (b *fsBackend) read(repoID string, objID string, w io.Writer) error {
 func (b *fsBackend) write(repoID string, objID string, r io.Reader, sync bool) error {
 	parentDir := path.Join(b.objDir, repoID, objID[:2])
 	p := path.Join(parentDir, objID[2:])
+	_, statErr := os.Stat(parentDir)
+	created := os.IsNotExist(statErr)
 	err := os.MkdirAll(parentDir, os.ModePerm)
 	if err != nil {
 		return err
@@ -101,12 +104,60 @@ func (b *fsBackend) write(repoID string, objID string, r io.Reader, sync bool) e
 		return err
 	}
 
+	// Durability: the content must be on stable storage before the rename publishes it, and
+	// the new name must be before anything (a commit, the branch in the database) refers to
+	// it. Upstream ignores the sync argument and never fsyncs, so a power loss could leave
+	// the database pointing at objects that were never written.
+	if durable.Load() {
+		if err := syncFile(tFile); err != nil {
+			return err
+		}
+	}
+	if err := tFile.Close(); err != nil {
+		return err
+	}
+
 	err = os.Rename(tFile.Name(), p)
 	if err != nil {
 		return err
 	}
 
+	if durable.Load() {
+		if err := syncDir(parentDir); err != nil {
+			return err
+		}
+		if created {
+			// The object's directory is new (and maybe the library's): their entries must be
+			// durable too. This happens once per id prefix per library.
+			for _, d := range []string{path.Dir(parentDir), b.objDir} {
+				if err := syncDir(d); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
 	return nil
+}
+
+// durable makes every object write fsync its file before the rename and its directory after
+// ([fileserver] fsync_objects, default on).
+var durable atomic.Bool
+
+func init() { durable.Store(true) }
+
+// SetDurable turns fsync of object writes on or off.
+func SetDurable(on bool) { durable.Store(on) }
+
+var syncFile = func(f *os.File) error { return f.Sync() }
+
+var syncDir = func(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 func (b *fsBackend) exists(repoID string, objID string) (bool, error) {
