@@ -3703,38 +3703,29 @@ func uploadRawBlksAPICB(rsp http.ResponseWriter, r *http.Request) *appError {
 }
 
 func doUploadRawBlks(rsp http.ResponseWriter, r *http.Request, fsm *recvData) *appError {
-	if err := r.ParseMultipartForm(1 << 20); err != nil {
+	// Stream the multipart body: each "file" part (named by its block id) is
+	// read into a pooled buffer, verified and written as it arrives, instead of
+	// ParseMultipartForm(1 MiB) first spilling every part to a temp file.
+	mr, err := r.MultipartReader()
+	if err != nil {
 		return &appError{nil, "", http.StatusBadRequest}
 	}
-	defer r.MultipartForm.RemoveAll()
 
 	repoID := fsm.repoID
 	user := fsm.user
 
-	formFiles := r.MultipartForm.File
-	fileHeaders, ok := formFiles["file"]
-	if !ok {
-		msg := "No file in multipart form.\n"
-		return &appError{nil, msg, http.StatusBadRequest}
-	}
-	for _, handler := range fileHeaders {
-		fileName := filepath.Base(handler.Filename)
-		fsm.fileNames = append(fsm.fileNames, fileName)
-		fsm.fileHeaders = append(fsm.fileHeaders, handler)
+	repo := repomgr.Get(repoID)
+	if repo == nil {
+		msg := "Failed to get repo.\n"
+		err := fmt.Errorf("Failed to get repo %s", repoID)
+		return &appError{err, msg, http.StatusInternalServerError}
 	}
 
-	if fsm.fileNames == nil {
-		msg := "No file.\n"
-		return &appError{nil, msg, http.StatusBadRequest}
+	if appErr := storeRawBlockParts(repo.StoreID, mr); appErr != nil {
+		return appErr
 	}
 
-	if err := checkTmpFileList(fsm); err != nil {
-		return err
-	}
-
-	if err := postBlocks(repoID, user, fsm); err != nil {
-		return err
-	}
+	go updateSizePool.AddTask(repo.ID)
 
 	var contentLen int64
 	lenstr := r.Header.Get("Content-Length")
@@ -3757,55 +3748,58 @@ func doUploadRawBlks(rsp http.ResponseWriter, r *http.Request, fsm *recvData) *a
 	return nil
 }
 
-func postBlocks(repoID, user string, fsm *recvData) *appError {
-	blockIDs := fsm.fileNames
-	fileHeaders := fsm.fileHeaders
-	repo := repomgr.Get(repoID)
-	if repo == nil {
-		msg := "Failed to get repo.\n"
-		err := fmt.Errorf("Failed to get repo %s", repoID)
-		return &appError{err, msg, http.StatusInternalServerError}
-	}
-
-	if err := indexRawBlocks(repo.StoreID, blockIDs, fileHeaders); err != nil {
-		err := fmt.Errorf("failed to index file blocks")
-		return &appError{err, "", http.StatusInternalServerError}
-	}
-
-	go updateSizePool.AddTask(repo.ID)
-
-	return nil
-}
-
-func indexRawBlocks(repoID string, blockIDs []string, fileHeaders []*multipart.FileHeader) error {
-	for i, handler := range fileHeaders {
-		if err := indexRawBlock(repoID, blockIDs[i], handler); err != nil {
-			return err
+// storeRawBlockParts reads the "file" parts of an upload-raw-blks body one at
+// a time, verifies each against its name (the block id) and stores it.
+func storeRawBlockParts(storeID string, mr *multipart.Reader) *appError {
+	var nBlocks int
+	var totalSize int64
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
 		}
+		if err != nil {
+			return &appError{nil, "", http.StatusBadRequest}
+		}
+		// Parts without a filename are form values; this API uses none.
+		if part.FormName() != "file" || part.FileName() == "" {
+			part.Close()
+			continue
+		}
+		blockID := filepath.Base(part.FileName())
+		data, bp, err := readBlockPart(part)
+		part.Close()
+		if err != nil {
+			putBlockBuf(bp)
+			if errors.Is(err, errBlockTooLarge) {
+				return &appError{nil, "File size is too large.\n", seafHTTPResTooLarge}
+			}
+			return &appError{nil, "", http.StatusBadRequest}
+		}
+		totalSize += int64(len(data))
+		if option.MaxUploadSize > 0 && uint64(totalSize) > option.MaxUploadSize {
+			putBlockBuf(bp)
+			return &appError{nil, "File size is too large.\n", seafHTTPResTooLarge}
+		}
+		err = storeRawBlock(storeID, blockID, data)
+		putBlockBuf(bp)
+		if err != nil {
+			err := fmt.Errorf("failed to index file blocks: %v", err)
+			return &appError{err, "", http.StatusInternalServerError}
+		}
+		nBlocks++
 	}
 
+	if nBlocks == 0 {
+		msg := "No file in multipart form.\n"
+		return &appError{nil, msg, http.StatusBadRequest}
+	}
 	return nil
 }
 
-// indexRawBlock reads one uploaded block into a pooled buffer of its known
-// size (instead of a bytes.Buffer grown by doubling), checks its id and
-// writes it.
-func indexRawBlock(repoID, blockID string, handler *multipart.FileHeader) error {
-	bp := getBlockBuf(handler.Size)
-	defer putBlockBuf(bp)
-	buf := *bp
-
-	f, err := handler.Open()
-	if err != nil {
-		err := fmt.Errorf("failed to open file for read: %v", err)
-		return err
-	}
-	_, err = io.ReadFull(f, buf)
-	f.Close()
-	if err != nil {
-		err := fmt.Errorf("failed to read block: %v", err)
-		return err
-	}
+// storeRawBlock checks that buf hashes to blockID and writes it unless the
+// block already exists.
+func storeRawBlock(repoID, blockID string, buf []byte) error {
 	checkSum := sha1Chunked(buf)
 	blkID := hex.EncodeToString(checkSum[:])
 	if blkID != blockID {
@@ -3817,7 +3811,7 @@ func indexRawBlock(repoID, blockID string, handler *multipart.FileHeader) error 
 		return nil
 	}
 
-	err = blockmgr.Write(repoID, blkID, bytes.NewReader(buf))
+	err := blockmgr.Write(repoID, blkID, bytes.NewReader(buf))
 	if err != nil {
 		err := fmt.Errorf("failed to write block: %s/%s: %v", repoID, blkID, err)
 		return err

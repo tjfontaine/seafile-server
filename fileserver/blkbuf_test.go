@@ -60,15 +60,15 @@ func TestSha1Chunked(t *testing.T) {
 	}
 }
 
-func TestIndexRawBlocks(t *testing.T) {
+func TestStoreRawBlockParts(t *testing.T) {
 	blkbufSetup(t)
 	r, datas, ids := makeRawBlksRequest(t, []int{1 << 23, 1 << 23, 3<<20 + 5, 10 << 20, 1})
-	if err := r.ParseMultipartForm(1 << 20); err != nil {
+	mr, err := r.MultipartReader()
+	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.MultipartForm.RemoveAll()
-	if err := indexRawBlocks(blkbufTestRepo, ids, r.MultipartForm.File["file"]); err != nil {
-		t.Fatal(err)
+	if appErr := storeRawBlockParts(blkbufTestRepo, mr); appErr != nil {
+		t.Fatal(appErr.Error, appErr.Message)
 	}
 	for i, id := range ids {
 		var got bytes.Buffer
@@ -81,63 +81,91 @@ func TestIndexRawBlocks(t *testing.T) {
 	}
 }
 
-func TestIndexRawBlocksMismatch(t *testing.T) {
+func TestStoreRawBlockPartsMismatch(t *testing.T) {
 	blkbufSetup(t)
-	r, _, _ := makeRawBlksRequest(t, []int{4096})
-	if err := r.ParseMultipartForm(1 << 20); err != nil {
-		t.Fatal(err)
-	}
-	defer r.MultipartForm.RemoveAll()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
 	bad := "0000000000000000000000000000000000000000"
-	if err := indexRawBlocks(blkbufTestRepo, []string{bad}, r.MultipartForm.File["file"]); err == nil {
-		t.Fatal("expected id mismatch error")
+	w, _ := mw.CreateFormFile("file", bad)
+	w.Write([]byte("not the block you named"))
+	mw.Close()
+	mr := multipart.NewReader(&body, mw.Boundary())
+	appErr := storeRawBlockParts(blkbufTestRepo, mr)
+	if appErr == nil || appErr.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 for id mismatch, got %+v", appErr)
 	}
 	if ok, _ := blockmgr.Exists(blkbufTestRepo, bad); ok {
 		t.Fatal("mismatched block was written")
 	}
 }
 
-// oldIndexRawBlock is the v13.0.32 per-block body of indexRawBlocks, kept
-// here only to compare allocations.
-func oldIndexRawBlock(handler *multipart.FileHeader) [sha1.Size]byte {
-	var buf bytes.Buffer
-	f, _ := handler.Open()
-	buf.ReadFrom(f)
-	f.Close()
-	return sha1.Sum(buf.Bytes())
+func TestStoreRawBlockPartsTooLarge(t *testing.T) {
+	blkbufSetup(t)
+	r, _, _ := makeRawBlksRequest(t, []int{maxRawBlockSize + 1})
+	mr, _ := r.MultipartReader()
+	appErr := storeRawBlockParts(blkbufTestRepo, mr)
+	if appErr == nil || appErr.Code != seafHTTPResTooLarge {
+		t.Fatalf("expected too-large error, got %+v", appErr)
+	}
 }
 
-func newIndexRawBlock(handler *multipart.FileHeader) [sha1.Size]byte {
-	bp := getBlockBuf(handler.Size)
-	defer putBlockBuf(bp)
-	f, _ := handler.Open()
-	defer f.Close()
-	if _, err := io.ReadFull(f, *bp); err != nil {
-		panic(err)
+func TestStoreRawBlockPartsEmpty(t *testing.T) {
+	blkbufSetup(t)
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	mw.WriteField("file", "a value, not a file")
+	mw.Close()
+	appErr := storeRawBlockParts(blkbufTestRepo, multipart.NewReader(&body, mw.Boundary()))
+	if appErr == nil || appErr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for no file parts, got %+v", appErr)
 	}
-	return sha1Chunked(*bp)
 }
 
-func benchRead(b *testing.B, fn func(*multipart.FileHeader) [sha1.Size]byte) {
-	option.FixedBlockSize = 1 << 23
-	r, _, _ := makeRawBlksRequest(b, []int{1 << 23, 1 << 23, 1 << 23, 1 << 23})
-	if err := r.ParseMultipartForm(1 << 20); err != nil {
-		b.Fatal(err)
-	}
+// oldRawBlks is the v13.0.32 upload-raw-blks body handling (ParseMultipartForm
+// spill + bytes.Buffer per block + sha1.Sum), kept only to compare.
+func oldRawBlks(r *http.Request) {
+	r.ParseMultipartForm(1 << 20)
 	defer r.MultipartForm.RemoveAll()
-	fhs := r.MultipartForm.File["file"]
-	b.SetBytes(4 << 23)
+	for _, fh := range r.MultipartForm.File["file"] {
+		var buf bytes.Buffer
+		f, _ := fh.Open()
+		buf.ReadFrom(f)
+		f.Close()
+		sha1.Sum(buf.Bytes())
+	}
+}
+
+func newRawBlks(r *http.Request) {
+	mr, _ := r.MultipartReader()
+	for {
+		part, err := mr.NextPart()
+		if err != nil {
+			return
+		}
+		data, bp, _ := readBlockPart(part)
+		sha1Chunked(data)
+		putBlockBuf(bp)
+	}
+}
+
+// benchRawBlks measures one 4 x 8 MiB request per iteration, without the
+// final block write (common to both).
+func benchRawBlks(b *testing.B, fn func(*http.Request)) {
+	option.FixedBlockSize = 1 << 23
+	tmpl, _, _ := makeRawBlksRequest(b, []int{1 << 23, 1 << 23, 1 << 23, 1 << 23})
+	body, _ := io.ReadAll(tmpl.Body)
+	b.SetBytes(int64(len(body)))
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		for _, fh := range fhs {
-			fn(fh)
-		}
+		r, _ := http.NewRequest("POST", "/upload-raw-blks-api/x", bytes.NewReader(body))
+		r.Header.Set("Content-Type", tmpl.Header.Get("Content-Type"))
+		fn(r)
 	}
 }
 
-func BenchmarkRawBlockReadOld(b *testing.B) { benchRead(b, oldIndexRawBlock) }
-func BenchmarkRawBlockReadNew(b *testing.B) { benchRead(b, newIndexRawBlock) }
+func BenchmarkRawBlksOld(b *testing.B) { benchRawBlks(b, oldRawBlks) }
+func BenchmarkRawBlksNew(b *testing.B) { benchRawBlks(b, newRawBlks) }
 
 func TestChunkFile(t *testing.T) {
 	blkbufSetup(t)
