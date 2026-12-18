@@ -1448,6 +1448,7 @@ func writeBlockDataToTmpFile(r *http.Request, fsm *recvData, formFiles map[strin
 	if err != nil {
 		return &appError{err, "Internal error.\n", http.StatusInternalServerError}
 	}
+	preIndexAfterWrite(repoID, tmpFile, fsm)
 
 	return nil
 }
@@ -1836,6 +1837,11 @@ func postMultiFiles(rsp http.ResponseWriter, r *http.Request, repoID, parentDir,
 	var sizes []int64
 	if fsm.rstart >= 0 {
 		for _, filePath := range files {
+			if id, size, ok := preIndexFinish(r.Context(), filePath, repo.Version); ok && cryptKey == nil {
+				ids = append(ids, id)
+				sizes = append(sizes, size)
+				continue
+			}
 			id, size, err := indexBlocks(r.Context(), repo.StoreID, repo.Version, filePath, nil, cryptKey)
 			if err != nil {
 				if !errors.Is(err, context.Canceled) {
@@ -3326,7 +3332,12 @@ func putFile(rsp http.ResponseWriter, r *http.Request, repoID, parentDir, user, 
 	var size int64
 	if fsm.rstart >= 0 {
 		filePath := files[0]
-		id, fileSize, err := indexBlocks(r.Context(), repo.StoreID, repo.Version, filePath, nil, cryptKey)
+		id, fileSize, err := "", int64(0), error(nil)
+		if pid, psize, ok := preIndexFinish(r.Context(), filePath, repo.Version); ok && cryptKey == nil {
+			id, fileSize = pid, psize
+		} else {
+			id, fileSize, err = indexBlocks(r.Context(), repo.StoreID, repo.Version, filePath, nil, cryptKey)
+		}
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
 				err := fmt.Errorf("failed to index blocks: %w", err)
