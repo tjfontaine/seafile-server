@@ -3748,7 +3748,7 @@ func commitFileBlocks(repoID, parentDir, fileName, blockIDsJSON, user string, fi
 		return "", &appError{err, "", http.StatusInternalServerError}
 	}
 
-	fileID, appErr := indexExistedFileBlocks(repoID, repo.Version, blkIDs, fileSize)
+	fileID, appErr := indexExistedFileBlocks(repo.StoreID, repo.Version, blkIDs, fileSize)
 	if appErr != nil {
 		return "", appErr
 	}
@@ -3804,19 +3804,38 @@ func checkQuotaBeforeCommitBlocks(storeID string, blockIDs []string) *appError {
 	return nil
 }
 
-func indexExistedFileBlocks(repoID string, version int, blkIDs []string, fileSize int64) (string, *appError) {
+// indexExistedFileBlocks writes the file object for already uploaded blocks. storeID is the
+// library's store (the origin library's for a sub-library), where its blocks and fs objects live.
+// The client-supplied fileSize must equal the blocks' total size: otherwise the file would be listed
+// with one size and served with another, and every download of it would end short.
+func indexExistedFileBlocks(storeID string, version int, blkIDs []string, fileSize int64) (string, *appError) {
 	if len(blkIDs) == 0 {
+		if fileSize != 0 {
+			msg := fmt.Sprintf("file_size %d does not match the blocks' total size 0.\n", fileSize)
+			return "", &appError{nil, msg, http.StatusBadRequest}
+		}
 		return fsmgr.EmptySha1, nil
 	}
 
+	var total int64
 	for _, blkID := range blkIDs {
-		if exists, _ := blockmgr.Exists(repoID, blkID); !exists {
+		if exists, _ := blockmgr.Exists(storeID, blkID); !exists {
 			err := fmt.Errorf("failed to check block: %s", blkID)
 			return "", &appError{err, "", seafHTTPResBlockMissing}
 		}
+		size, err := blockmgr.Stat(storeID, blkID)
+		if err != nil {
+			err := fmt.Errorf("failed to stat block %s: %v", blkID, err)
+			return "", &appError{err, "", seafHTTPResBlockMissing}
+		}
+		total += size
+	}
+	if total != fileSize {
+		msg := fmt.Sprintf("file_size %d does not match the blocks' total size %d.\n", fileSize, total)
+		return "", &appError{nil, msg, http.StatusBadRequest}
 	}
 
-	fileID, err := writeSeafile(repoID, version, fileSize, blkIDs)
+	fileID, err := writeSeafile(storeID, version, fileSize, blkIDs)
 	if err != nil {
 		err := fmt.Errorf("failed to write seafile: %v", err)
 		return "", &appError{err, "", http.StatusInternalServerError}
