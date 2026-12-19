@@ -46,6 +46,11 @@ var (
 	// FsyncObjects: fsync every stored object (block, fs object, commit) and its directory before
 	// it can be referenced ([fileserver] fsync_objects, default true; upstream never fsyncs).
 	FsyncObjects bool
+	// Upload sessions (upload_session.go): idle seconds before a session and its data are
+	// removed, the largest PUT chunk, and how many open sessions one user may have.
+	UploadSessionTTL        int64
+	UploadSessionMaxChunk   int64
+	UploadSessionMaxPerUser int
 
 	// general options
 	CloudMode bool
@@ -116,6 +121,9 @@ func initDefaultOptions() {
 	VerifyClientBlocks = true
 	SyncAuthCacheTTL = 60
 	FsyncObjects = true
+	UploadSessionTTL = 24 * 3600
+	UploadSessionMaxChunk = 64 << 20
+	UploadSessionMaxPerUser = 20
 	FsIdListRequestTimeout = -1
 	DBOpTimeout = 60 * time.Second
 	RedisHost = "127.0.0.1"
@@ -252,6 +260,21 @@ func parseFileServerSection(section *ini.Section) {
 	if key, err := section.GetKey("fsync_objects"); err == nil {
 		if v, err := key.Bool(); err == nil {
 			FsyncObjects = v
+		}
+	}
+	if key, err := section.GetKey("upload_session_ttl"); err == nil {
+		if v, err := key.Int64(); err == nil && v > 0 {
+			UploadSessionTTL = v
+		}
+	}
+	if key, err := section.GetKey("upload_session_max_chunk"); err == nil {
+		if v, err := key.Int64(); err == nil && v > 0 {
+			UploadSessionMaxChunk = v
+		}
+	}
+	if key, err := section.GetKey("upload_session_max_per_user"); err == nil {
+		if v, err := key.Int(); err == nil && v > 0 {
+			UploadSessionMaxPerUser = v
 		}
 	}
 	if key, err := section.GetKey("sync_auth_cache_ttl"); err == nil {

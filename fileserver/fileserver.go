@@ -268,6 +268,7 @@ func main() {
 
 	commitmgr.Init(centralDir, dataDir)
 	objstore.SetDurable(option.FsyncObjects)
+	startUploadSessionSweeper()
 
 	share.Init(ccnetDB, seafileDB, option.GroupTableName, option.CloudMode)
 
@@ -363,6 +364,8 @@ func newHTTPRouter() *mux.Router {
 	r.Handle("/update-aj/{.*}", appHandler(updateAjaxCB))
 	r.Handle("/upload-blks-api/{.*}", appHandler(uploadBlksAPICB))
 	r.Handle("/upload-raw-blks-api/{.*}", appHandler(uploadRawBlksAPICB))
+	r.Handle("/upload-session/{token}", appHandler(uploadSessionCB))
+	r.Handle("/upload-session/{token}/commit", appHandler(uploadSessionCB))
 
 	// links api
 	//r.Handle("/u/{.*}", appHandler(uploadLinkCB))
@@ -426,7 +429,8 @@ func newHTTPRouter() *mux.Router {
 //   - token-revoke: DELETE /repo/<id>/token revokes the presented sync token.
 //   - expected-file-id: update-api and upload-blks-api take expected_file_id (409 on mismatch).
 //   - verified-sync-upload: sync-protocol block, fs and commit uploads are checked against their ids.
-var protocolExtensions = []string{"token-revoke", "expected-file-id", "verified-sync-upload"}
+//   - upload-session: resumable, cancellable upload sessions (upload_session.go).
+var protocolExtensions = []string{"token-revoke", "expected-file-id", "verified-sync-upload", "upload-session"}
 
 func handleProtocolVersion(rsp http.ResponseWriter, r *http.Request) {
 	ext, _ := json.Marshal(protocolExtensions)
