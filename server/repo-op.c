@@ -417,6 +417,249 @@ gen_merge_description (SeafRepo *repo,
     return desc;
 }
 
+/*
+ * House fork: conditional rename, move and delete.
+ *
+ * The conditional RPCs (seafile_*_if) store a list of (path, expected id)
+ * pairs for one repo in thread-local state for the length of the call.
+ * The list is checked once against the head when the call starts, and
+ * again in gen_new_commit against the head that the branch update
+ * compares-and-swaps against, on every retry.  So the operation only lands
+ * if, at the moment of the swap, every path still had its expected id; an
+ * unrelated concurrent change still merges as before.
+ *
+ * An id is a file id or, for a folder, the folder's fs object id.  An empty
+ * folder has the all-zero id, which is a valid expected value.
+ */
+typedef struct {
+    char *repo_id;
+    GList *paths;       /* char *, canonical "/a/b" */
+    GList *ids;         /* char *, 40 hex */
+    char *failure;      /* JSON of the first failure, if any */
+    gboolean consumed;  /* a checked commit has landed */
+} HousePreconds;
+
+static void
+house_preconds_free (gpointer p)
+{
+    HousePreconds *pc = p;
+    if (!pc)
+        return;
+    g_free (pc->repo_id);
+    g_list_free_full (pc->paths, g_free);
+    g_list_free_full (pc->ids, g_free);
+    g_free (pc->failure);
+    g_free (pc);
+}
+
+static GPrivate house_preconds_key = G_PRIVATE_INIT (house_preconds_free);
+
+static gboolean
+house_is_obj_id (const char *s)
+{
+    int i;
+    if (!s || strlen (s) != 40)
+        return FALSE;
+    for (i = 0; i < 40; i++)
+        if (!g_ascii_isxdigit (s[i]) || g_ascii_isupper (s[i]))
+            return FALSE;
+    return TRUE;
+}
+
+static char *
+house_canon_path (const char *path)
+{
+    char *norm, *canon;
+    if (!path || path[0] == '\0')
+        return NULL;
+    norm = normalize_utf8_path (path);
+    if (!norm)
+        return NULL;
+    if (norm[0] != '/') {
+        canon = g_strconcat ("/", norm, NULL);
+        g_free (norm);
+        norm = canon;
+    }
+    canon = get_canonical_path (norm);
+    g_free (norm);
+    if (canon[0] == '\0') {
+        g_free (canon);
+        canon = g_strdup ("/");
+    }
+    return canon;
+}
+
+static int
+house_check_preconds (SeafRepo *repo, SeafCommit *head, GError **error)
+{
+    HousePreconds *pc = g_private_get (&house_preconds_key);
+    GList *p, *q;
+
+    if (!pc || !pc->paths || pc->consumed ||
+        g_strcmp0 (pc->repo_id, repo->id) != 0)
+        return 0;
+
+    for (p = pc->paths, q = pc->ids; p && q; p = p->next, q = q->next) {
+        const char *path = p->data, *expected = q->data;
+        char *cur = NULL;
+        guint32 mode = 0;
+        GError *err = NULL;
+
+        if (strcmp (path, "/") == 0)
+            cur = g_strdup (head->root_id);
+        else
+            cur = seaf_fs_manager_path_to_obj_id (seaf->fs_mgr, repo->store_id,
+                                                  repo->version, head->root_id,
+                                                  path, &mode, &err);
+        if (err) {
+            /* A missing path is an answer (current_id null); any other
+             * error while reading the tree fails the call. */
+            if (err->code != SEAF_ERR_PATH_NO_EXIST) {
+                seaf_warning ("Precondition check for %s in repo %.8s failed: %s.\n",
+                              path, repo->id, err->message);
+                g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_GENERAL,
+                             "Failed to check precondition");
+                g_clear_error (&err);
+                g_free (cur);
+                return -1;
+            }
+            g_clear_error (&err);
+        }
+
+        if (!cur || strcmp (cur, expected) != 0) {
+            json_t *o = json_object ();
+            char *dump;
+            json_object_set_new (o, "path", json_string (path));
+            json_object_set_new (o, "expected_id", json_string (expected));
+            json_object_set_new (o, "current_id", cur ? json_string (cur) : json_null ());
+            dump = json_dumps (o, JSON_COMPACT);
+            json_decref (o);
+            g_free (pc->failure);
+            pc->failure = g_strdup (dump);
+            g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_PRECONDITION,
+                         HOUSE_PRECONDITION_PREFIX "%s", dump);
+            free (dump);
+            g_free (cur);
+            return -1;
+        }
+        g_free (cur);
+    }
+    return 0;
+}
+
+int
+seaf_repo_manager_begin_preconditions (SeafRepoManager *mgr,
+                                       const char *repo_id,
+                                       const char *preconds_json,
+                                       GError **error)
+{
+    HousePreconds *pc;
+    json_t *arr = NULL;
+    json_error_t jerr;
+    size_t i;
+    SeafRepo *repo = NULL;
+    SeafCommit *head = NULL;
+    int ret = 0;
+
+    g_private_replace (&house_preconds_key, NULL);
+
+    if (!preconds_json || preconds_json[0] == '\0')
+        return 0;
+
+    arr = json_loadb (preconds_json, strlen (preconds_json), 0, &jerr);
+    if (!arr || !json_is_array (arr)) {
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS,
+                     "Invalid preconditions");
+        if (arr) json_decref (arr);
+        return -1;
+    }
+    if (json_array_size (arr) > 1000) {
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS,
+                     "Too many preconditions");
+        json_decref (arr);
+        return -1;
+    }
+
+    pc = g_new0 (HousePreconds, 1);
+    pc->repo_id = g_strdup (repo_id);
+    for (i = 0; i < json_array_size (arr); i++) {
+        json_t *o = json_array_get (arr, i);
+        const char *path = json_string_value (json_object_get (o, "path"));
+        const char *id = json_string_value (json_object_get (o, "id"));
+        char *canon = house_canon_path (path);
+        if (!canon || !house_is_obj_id (id)) {
+            g_free (canon);
+            g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS,
+                         "Invalid precondition");
+            house_preconds_free (pc);
+            json_decref (arr);
+            return -1;
+        }
+        pc->paths = g_list_append (pc->paths, canon);
+        pc->ids = g_list_append (pc->ids, g_strdup (id));
+    }
+    json_decref (arr);
+    g_private_replace (&house_preconds_key, pc);
+
+    /* Check now too, so a stale request fails with the precondition error
+     * rather than whatever the operation would have said (e.g. "file does
+     * not exist" for a rename of a name another client already moved). */
+    repo = seaf_repo_manager_get_repo (mgr, repo_id);
+    if (!repo) {
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS, "No such repo");
+        ret = -1;
+        goto out;
+    }
+    head = seaf_commit_manager_get_commit (seaf->commit_mgr, repo->id,
+                                           repo->version, repo->head->commit_id);
+    if (!head) {
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_GENERAL, "Invalid repo");
+        ret = -1;
+        goto out;
+    }
+    ret = house_check_preconds (repo, head, error);
+
+out:
+    if (head) seaf_commit_unref (head);
+    if (repo) seaf_repo_unref (repo);
+    if (ret < 0 && (!error || !*error || (*error)->code != SEAF_ERR_PRECONDITION))
+        g_private_replace (&house_preconds_key, NULL);
+    return ret;
+}
+
+char *
+seaf_repo_manager_end_preconditions (SeafRepoManager *mgr, gboolean recheck)
+{
+    HousePreconds *pc = g_private_get (&house_preconds_key);
+    char *failure = NULL;
+
+    /* The operation failed for its own reason (e.g. "file does not exist"
+     * because a concurrent change landed after the first check): if an
+     * expected id no longer matches, that is the better answer. */
+    if (recheck && pc && !pc->failure && pc->paths) {
+        SeafRepo *repo = seaf_repo_manager_get_repo (mgr, pc->repo_id);
+        SeafCommit *head = NULL;
+        if (repo)
+            head = seaf_commit_manager_get_commit (seaf->commit_mgr, repo->id,
+                                                   repo->version,
+                                                   repo->head->commit_id);
+        if (head) {
+            GError *err = NULL;
+            pc->consumed = FALSE;
+            house_check_preconds (repo, head, &err);
+            g_clear_error (&err);
+            seaf_commit_unref (head);
+        }
+        if (repo)
+            seaf_repo_unref (repo);
+    }
+
+    if (pc && pc->failure)
+        failure = g_strdup (pc->failure);
+    g_private_replace (&house_preconds_key, NULL);
+    return failure;
+}
+
 static int
 gen_new_commit (const char *repo_id,
                 SeafCommit *base,
@@ -468,6 +711,13 @@ retry:
         seaf_warning ("Failed to find head commit %s of %s.\n",
                       repo->head->commit_id, repo_id);
         g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_GENERAL, "Invalid repo");
+        ret = -1;
+        goto out;
+    }
+
+    /* House fork: conditional operations, checked against the head this
+     * attempt will swap out. */
+    if (house_check_preconds (repo, current_head, error) < 0) {
         ret = -1;
         goto out;
     }
@@ -598,6 +848,14 @@ retry:
 
     if (new_commit_id)
         memcpy (new_commit_id, merged_commit->commit_id, 41);
+
+    /* House fork: the checked commit has landed; later commits made by the
+     * same call (e.g. merging a virtual repo back) are not re-checked. */
+    {
+        HousePreconds *pc = g_private_get (&house_preconds_key);
+        if (pc && g_strcmp0 (pc->repo_id, repo_id) == 0)
+            pc->consumed = TRUE;
+    }
 
 out:
     seaf_commit_unref (new_commit);

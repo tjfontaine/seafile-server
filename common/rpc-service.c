@@ -3264,6 +3264,129 @@ out:
     return ret;
 }
 
+/*
+ * House fork: conditional variants.  `preconds` is a JSON list
+ * [{"path": "/dir/name", "id": "<40 hex>"}, ...] of paths in the (source)
+ * library and the file or folder id each must still have.  On a mismatch
+ * the call fails with SEAF_ERR_PRECONDITION and a message of
+ * HOUSE_PRECONDITION_PREFIX + {"path","expected_id","current_id"}.  An
+ * empty or NULL list behaves exactly like the plain call.
+ */
+static void
+house_preconds_finish (gboolean failed, GError **error)
+{
+    char *failure = seaf_repo_manager_end_preconditions (seaf->repo_mgr, failed);
+
+    /* Some operations replace the error of a failed commit with their own
+     * (cross-library move says "Failed to move"); report the precondition. */
+    if (failed && failure && error &&
+        !(*error && (*error)->code == SEAF_ERR_PRECONDITION)) {
+        g_clear_error (error);
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_PRECONDITION,
+                     HOUSE_PRECONDITION_PREFIX "%s", failure);
+    }
+    g_free (failure);
+}
+
+static int
+house_preconds_start (const char *repo_id, const char *preconds, GError **error)
+{
+    if (!repo_id || !is_uuid_valid (repo_id)) {
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS, "Invalid repo id");
+        return -1;
+    }
+    if (seaf_repo_manager_begin_preconditions (seaf->repo_mgr, repo_id,
+                                               preconds, error) < 0) {
+        g_free (seaf_repo_manager_end_preconditions (seaf->repo_mgr, FALSE));
+        return -1;
+    }
+    return 0;
+}
+
+int
+seafile_rename_file_if (const char *repo_id,
+                        const char *parent_dir,
+                        const char *oldname,
+                        const char *newname,
+                        const char *user,
+                        const char *preconds,
+                        GError **error)
+{
+    int ret;
+    if (house_preconds_start (repo_id, preconds, error) < 0)
+        return -1;
+    ret = seafile_rename_file (repo_id, parent_dir, oldname, newname, user, error);
+    house_preconds_finish (ret < 0, error);
+    return ret;
+}
+
+int
+seafile_del_file_if (const char *repo_id,
+                     const char *parent_dir,
+                     const char *file_name,
+                     const char *user,
+                     const char *preconds,
+                     GError **error)
+{
+    int ret;
+    if (house_preconds_start (repo_id, preconds, error) < 0)
+        return -1;
+    ret = seafile_del_file (repo_id, parent_dir, file_name, user, error);
+    house_preconds_finish (ret < 0, error);
+    return ret;
+}
+
+int
+seafile_batch_del_files_if (const char *repo_id,
+                            const char *filepaths,
+                            const char *user,
+                            const char *preconds,
+                            GError **error)
+{
+    int ret;
+    if (house_preconds_start (repo_id, preconds, error) < 0)
+        return -1;
+    ret = seafile_batch_del_files (repo_id, filepaths, user, error);
+    house_preconds_finish (ret < 0, error);
+    return ret;
+}
+
+/* Preconditions apply to the source library only.  A cross-library move
+ * with preconditions always runs synchronously, so the check can happen
+ * in this thread; it copies first and deletes the source second, so if the
+ * source changed in between the copy stays in the destination and the
+ * source keeps its newer content (nothing is lost, the call reports the
+ * precondition failure). */
+GObject *
+seafile_move_file_if (const char *src_repo_id,
+                      const char *src_dir,
+                      const char *src_filename,
+                      const char *dst_repo_id,
+                      const char *dst_dir,
+                      const char *dst_filename,
+                      int replace,
+                      const char *user,
+                      int need_progress,
+                      int synchronous,
+                      const char *preconds,
+                      GError **error)
+{
+    GObject *ret;
+    gboolean have = preconds && preconds[0] != '\0' && strcmp (preconds, "[]") != 0;
+
+    if (house_preconds_start (src_repo_id, preconds, error) < 0)
+        return NULL;
+    if (have) {
+        synchronous = 1;
+        need_progress = 0;
+    }
+    ret = seafile_move_file (src_repo_id, src_dir, src_filename,
+                             dst_repo_id, dst_dir, dst_filename,
+                             replace, user, need_progress, synchronous, error);
+    house_preconds_finish (ret == NULL, error);
+    return ret;
+}
+
 int
 seafile_is_valid_filename (const char *repo_id,
                            const char *filename,

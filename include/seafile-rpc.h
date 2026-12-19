@@ -816,6 +816,45 @@ seafile_rename_file (const char *repo_id,
                      const char *user,
                      GError **error);
 
+/* House fork: conditional rename, delete and move (see rpc-service.c). */
+int
+seafile_rename_file_if (const char *repo_id,
+                        const char *parent_dir,
+                        const char *oldname,
+                        const char *newname,
+                        const char *user,
+                        const char *preconds,
+                        GError **error);
+
+int
+seafile_del_file_if (const char *repo_id,
+                     const char *parent_dir,
+                     const char *file_name,
+                     const char *user,
+                     const char *preconds,
+                     GError **error);
+
+int
+seafile_batch_del_files_if (const char *repo_id,
+                            const char *filepaths,
+                            const char *user,
+                            const char *preconds,
+                            GError **error);
+
+GObject *
+seafile_move_file_if (const char *src_repo_id,
+                      const char *src_dir,
+                      const char *src_filename,
+                      const char *dst_repo_id,
+                      const char *dst_dir,
+                      const char *dst_filename,
+                      int replace,
+                      const char *user,
+                      int need_progress,
+                      int synchronous,
+                      const char *preconds,
+                      GError **error);
+
 /**
  * Return non-zero if filename is valid.
  */

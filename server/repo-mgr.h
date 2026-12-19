@@ -495,6 +495,21 @@ seaf_repo_manager_move_multiple_files (SeafRepoManager *mgr,
                                        int synchronous,
                                        GError **error);
 
+/* House fork: conditional operations.  begin stores a JSON list
+ * [{"path": "/a/b", "id": "<40 hex>"}, ...] for repo_id in thread-local
+ * state and checks it against the current head; every commit to that repo
+ * made by this thread is then checked again until end is called, which
+ * returns the JSON of a failed check (or NULL) and clears the state; with
+ * recheck (the operation failed) it checks once more against the head. */
+int
+seaf_repo_manager_begin_preconditions (SeafRepoManager *mgr,
+                                       const char *repo_id,
+                                       const char *preconds_json,
+                                       GError **error);
+
+char *
+seaf_repo_manager_end_preconditions (SeafRepoManager *mgr, gboolean recheck);
+
 int
 seaf_repo_manager_rename_file (SeafRepoManager *mgr,
                                const char *repo_id,

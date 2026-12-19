@@ -146,6 +146,28 @@ class SeafServerThreadedRpcClient(NamedPipeClient):
         pass
     rename_file = seafile_rename_file
 
+    # House fork: conditional variants; the last argument is a JSON list
+    # [{"path": ..., "id": ...}] (see seaserv.api for the error format).
+    @searpc_func("int", ["string", "string", "string", "string", "string", "string"])
+    def seafile_rename_file_if(repo_id, parent_dir, oldname, newname, user, preconds):
+        pass
+    rename_file_if = seafile_rename_file_if
+
+    @searpc_func("int", ["string", "string", "string", "string", "string"])
+    def seafile_del_file_if(repo_id, parent_dir, filename, user, preconds):
+        pass
+    del_file_if = seafile_del_file_if
+
+    @searpc_func("int", ["string", "string", "string", "string"])
+    def seafile_batch_del_files_if(repo_id, filepaths, user, preconds):
+        pass
+    batch_del_files_if = seafile_batch_del_files_if
+
+    @searpc_func("object", ["string", "string", "string", "string", "string", "string", "int", "string", "int", "int", "string"])
+    def seafile_move_file_if(src_repo, src_dir, src_filename, dst_repo, dst_dir, dst_filename, replace, user, need_progress, synchronous, preconds):
+        pass
+    move_file_if = seafile_move_file_if
+
     @searpc_func("int", ["string", "string"])
     def seafile_is_valid_filename(repo_id, filename):
         pass

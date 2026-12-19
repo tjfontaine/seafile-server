@@ -225,6 +225,27 @@ static void start_rpc_service (const char *seafile_dir,
                                      "seafile_rename_file",
                     searpc_signature_int__string_string_string_string_string());
 
+    /* House fork: conditional rename, delete and move. */
+    searpc_server_register_function ("seafserv-threaded-rpcserver",
+                                     seafile_rename_file_if,
+                                     "seafile_rename_file_if",
+                    searpc_signature_int__string_string_string_string_string_string());
+
+    searpc_server_register_function ("seafserv-threaded-rpcserver",
+                                     seafile_del_file_if,
+                                     "seafile_del_file_if",
+                    searpc_signature_int__string_string_string_string_string());
+
+    searpc_server_register_function ("seafserv-threaded-rpcserver",
+                                     seafile_batch_del_files_if,
+                                     "seafile_batch_del_files_if",
+                    searpc_signature_int__string_string_string_string());
+
+    searpc_server_register_function ("seafserv-threaded-rpcserver",
+                                     seafile_move_file_if,
+                                     "seafile_move_file_if",
+       searpc_signature_object__string_string_string_string_string_string_int_string_int_int_string());
+
     searpc_server_register_function ("seafserv-threaded-rpcserver",
                                      seafile_is_valid_filename,
                                      "seafile_is_valid_filename",

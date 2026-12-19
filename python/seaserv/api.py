@@ -16,6 +16,29 @@ relative path format (like 'test'). The API can handle both formats.
 REPO_STATUS_NORMAL = 0
 REPO_STATUS_READ_ONLY = 1
 
+# House fork: conditional rename, move and delete.
+HOUSE_PRECONDITION_PREFIX = 'HOUSE_PRECONDITION_FAILED '
+
+
+def _preconds_json(preconditions):
+    import json as _json
+    items = []
+    for p in preconditions:
+        items.append({'path': p['path'], 'id': p['id']})
+    return _json.dumps(items)
+
+
+def precondition_failure(exc):
+    import json as _json
+    msg = getattr(exc, 'msg', None) or (exc.args[0] if getattr(exc, 'args', None) else '')
+    if not isinstance(msg, str) or not msg.startswith(HOUSE_PRECONDITION_PREFIX):
+        return None
+    try:
+        return _json.loads(msg[len(HOUSE_PRECONDITION_PREFIX):])
+    except ValueError:
+        return None
+
+
 class SeafileAPI(object):
 
     def __init__(self):
@@ -301,10 +324,18 @@ class SeafileAPI(object):
     '''
     If you want to delete multiple files in a batch, @filename should be json array
     '''
-    def del_file(self, repo_id, parent_dir, filename, username):
+    def del_file(self, repo_id, parent_dir, filename, username, preconditions=None):
+        """House fork: `preconditions` is a list of {"path", "id"}; see
+        precondition_failure()."""
+        if preconditions:
+            return seafserv_threaded_rpc.del_file_if(repo_id, parent_dir, filename, username,
+                                                     _preconds_json(preconditions))
         return seafserv_threaded_rpc.del_file(repo_id, parent_dir, filename, username)
 
-    def batch_del_files(self, repo_id, filepaths, username):
+    def batch_del_files(self, repo_id, filepaths, username, preconditions=None):
+        if preconditions:
+            return seafserv_threaded_rpc.batch_del_files_if(repo_id, filepaths, username,
+                                                            _preconds_json(preconditions))
         return seafserv_threaded_rpc.batch_del_files(repo_id, filepaths, username)
 
     '''
@@ -319,7 +350,15 @@ class SeafileAPI(object):
                                                username, need_progress, synchronous)
 
     def move_file(self, src_repo, src_dir, src_filename, dst_repo, dst_dir,
-                  dst_filename, replace, username, need_progress, synchronous=0):
+                  dst_filename, replace, username, need_progress, synchronous=0,
+                  preconditions=None):
+        """House fork: `preconditions` apply to the source library; with
+        them a cross-library move runs synchronously."""
+        if preconditions:
+            return seafserv_threaded_rpc.move_file_if(src_repo, src_dir, src_filename,
+                                                      dst_repo, dst_dir, dst_filename,
+                                                      replace, username, need_progress,
+                                                      synchronous, _preconds_json(preconditions))
         return seafserv_threaded_rpc.move_file(src_repo, src_dir, src_filename,
                                                dst_repo, dst_dir, dst_filename,
                                                replace, username, need_progress, synchronous)
@@ -330,9 +369,21 @@ class SeafileAPI(object):
     def cancel_copy_task(self, task_id):
         return seafserv_threaded_rpc.cancel_copy_task(task_id)
 
-    def rename_file(self, repo_id, parent_dir, oldname, newname, username):
+    def rename_file(self, repo_id, parent_dir, oldname, newname, username,
+                    preconditions=None):
+        if preconditions:
+            return seafserv_threaded_rpc.rename_file_if(repo_id, parent_dir,
+                                                        oldname, newname, username,
+                                                        _preconds_json(preconditions))
         return seafserv_threaded_rpc.rename_file(repo_id, parent_dir,
                                                  oldname, newname, username)
+
+    @staticmethod
+    def precondition_failure(exc):
+        """House fork: if `exc` (a SearpcError from a call made with
+        preconditions) is a failed precondition, return
+        {"path", "expected_id", "current_id"}; otherwise None."""
+        return precondition_failure(exc)
 
     def post_dir(self, repo_id, parent_dir, dirname, username):
         """Add a directory"""

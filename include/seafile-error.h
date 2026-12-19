@@ -25,5 +25,10 @@
 #define SEAF_ERR_CONCURRENT_UPLOAD 520
 #define SEAF_ERR_FILES_WITH_SAME_NAME 521
 #define SEAF_ERR_GC_CONFLICT 522
+/* house fork: a conditional operation's expected id did not match. The
+ * error message is HOUSE_PRECONDITION_PREFIX followed by a JSON object
+ * {"path": ..., "expected_id": ..., "current_id": ... or null}. */
+#define SEAF_ERR_PRECONDITION 523
+#define HOUSE_PRECONDITION_PREFIX "HOUSE_PRECONDITION_FAILED "
 
 #endif
