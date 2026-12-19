@@ -29,6 +29,15 @@ its own tests. The commits fall into four groups:
   - A bounded, asynchronous repo-update notification, so a hung notification server cannot
     stall commits.
   - The sync auth cache honours its expiry (`sync_auth_cache_ttl`, default 60 s).
+  - Resumable, cancellable upload sessions (`/upload-session/<token>`), keyed by a session
+    id; idle sessions expire and their data is removed.
+  - Conditional rename, move and delete: `seafile_*_if` RPCs and `preconditions=` in
+    seaserv, checked against the head that the commit replaces (the Seahub fork answers 412).
+  - Opt-in, per-library case-insensitive names (off by default; 409 `name_collision` on an
+    explicit name, folded auto-rename otherwise; sync commits are logged, never refused).
+
+Each feature's parameters, error codes and feature flags are described in its commit message
+and in the comments at the top of the code that implements it.
 
 `/protocol-version` still answers `"version": 2`. It also lists `extensions`, so that clients
 can use these features and fall back cleanly on stock servers. No existing request or response
@@ -67,10 +76,18 @@ The fileserver is a static Go binary. To reproduce a build byte for byte:
 
 ```
 cd fileserver
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOTOOLCHAIN=go1.27.4 GOFLAGS=-mod=readonly \
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOTOOLCHAIN=go1.27.5 GOFLAGS=-mod=readonly \
   go build -trimpath -buildvcs=false -ldflags "-s -w -buildid=" -o fileserver .
 sha256sum fileserver
 ```
+
+The C servers (seaf-server, seafserv-gc, seaf-fsck) replace the binaries in the
+`seafileltd/seafile-mc:13.0.32` image, so build them where that image's libraries match:
+Ubuntu 24.04 (glibc 2.39; a newer glibc gives binaries the image cannot load), linked
+against MariaDB's client library (`libmariadb-dev`, `libmariadb-dev-compat`; the image ships
+`libmariadb.so.3`, not `libmysqlclient`). Install the same build dependencies as CI, build
+libsearpc and libevhtp, then `./autogen.sh && ./configure --disable-fuse && make`. Ship the
+matching `python/seaserv` and `python/seafile` with them: the new RPCs need both sides.
 
 CI (`.github/workflows/house-ci.yml`) runs go vet and the tests. It also builds this binary
 and publishes it with its sha256 as an artifact, and builds the C servers. Actions are
