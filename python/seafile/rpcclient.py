@@ -168,6 +168,22 @@ class SeafServerThreadedRpcClient(NamedPipeClient):
         pass
     move_file_if = seafile_move_file_if
 
+    # House fork: per-library case-insensitive names.
+    @searpc_func("int", ["string", "int"])
+    def seafile_set_repo_case_insensitive(repo_id, on):
+        pass
+    set_repo_case_insensitive = seafile_set_repo_case_insensitive
+
+    @searpc_func("int", ["string"])
+    def seafile_get_repo_case_insensitive(repo_id):
+        pass
+    get_repo_case_insensitive = seafile_get_repo_case_insensitive
+
+    @searpc_func("string", ["string"])
+    def seafile_house_fold_name(name):
+        pass
+    house_fold_name = seafile_house_fold_name
+
     @searpc_func("int", ["string", "string"])
     def seafile_is_valid_filename(repo_id, filename):
         pass

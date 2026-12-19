@@ -30,5 +30,10 @@
  * {"path": ..., "expected_id": ..., "current_id": ... or null}. */
 #define SEAF_ERR_PRECONDITION 523
 #define HOUSE_PRECONDITION_PREFIX "HOUSE_PRECONDITION_FAILED "
+/* house fork: in a case-insensitive library, a name equal to an existing
+ * one after case folding.  Message: HOUSE_NAME_COLLISION_PREFIX + JSON
+ * {"name": ..., "existing": ...}. */
+#define SEAF_ERR_NAME_COLLISION 524
+#define HOUSE_NAME_COLLISION_PREFIX "HOUSE_NAME_COLLISION "
 
 #endif

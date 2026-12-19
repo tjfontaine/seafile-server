@@ -1920,6 +1920,10 @@ func postMultiFiles(rsp http.ResponseWriter, r *http.Request, repoID, parentDir,
 
 	retStr, err := postFilesAndGenCommit(fileNames, repo.ID, user, canonPath, replace, ids, sizes, lastModify, gcID)
 	if err != nil {
+		var nc *nameCollisionError
+		if errors.As(err, &nc) {
+			return nameCollisionResponse(rsp, nc)
+		}
 		if errors.Is(err, ErrGCConflict) {
 			return &appError{nil, "GC Conflict.\n", http.StatusConflict}
 		} else {
@@ -1968,8 +1972,9 @@ func checkFilesWithSameName(repo *repomgr.Repo, canonPath string, fileNames []st
 		return false
 	}
 
+	fold := repoCaseInsensitive(repo.StoreID)
 	for _, name := range fileNames {
-		uniqueName := genUniqueName(name, dir.Entries)
+		uniqueName := genUniqueName(name, dir.Entries, fold)
 		if uniqueName == "" {
 			return true
 		}
@@ -2013,7 +2018,7 @@ func postFilesAndGenCommit(fileNames []string, repoID string, user, canonPath st
 retry:
 	rootID, err := doPostMultiFiles(repo, headCommit.RootID, canonPath, dents, user, replace, &names)
 	if err != nil {
-		err := fmt.Errorf("failed to post files to %s in repo %s", canonPath, repo.ID)
+		err := fmt.Errorf("failed to post files to %s in repo %s: %w", canonPath, repo.ID, err)
 		return "", err
 	}
 
@@ -2424,7 +2429,7 @@ func doPostMultiFiles(repo *repomgr.Repo, rootID, parentDir string, dents []*fsm
 
 	id, err := postMultiFilesRecursive(repo, rootID, parentDir, user, dents, replace, names)
 	if err != nil {
-		err := fmt.Errorf("failed to post multi files: %v", err)
+		err := fmt.Errorf("failed to post multi files: %w", err)
 		return "", err
 	}
 
@@ -2443,7 +2448,7 @@ func postMultiFilesRecursive(repo *repomgr.Repo, dirID, toPath, user string, den
 	if toPath == "" {
 		err := addNewEntries(repo, user, &olddir.Entries, dents, replace, names)
 		if err != nil {
-			err := fmt.Errorf("failed to add new entries: %v", err)
+			err := fmt.Errorf("failed to add new entries: %w", err)
 			return "", err
 		}
 		newdir, err := fsmgr.NewSeafdir(1, olddir.Entries)
@@ -2475,7 +2480,7 @@ func postMultiFilesRecursive(repo *repomgr.Repo, dirID, toPath, user string, den
 
 		id, err := postMultiFilesRecursive(repo, dent.ID, remain, user, dents, replace, names)
 		if err != nil {
-			err := fmt.Errorf("failed to post dirent %s: %v", dent.Name, err)
+			err := fmt.Errorf("failed to post dirent %s: %w", dent.Name, err)
 			return "", err
 		}
 		ret = id
@@ -2508,6 +2513,7 @@ func postMultiFilesRecursive(repo *repomgr.Repo, dirID, toPath, user string, den
 }
 
 func addNewEntries(repo *repomgr.Repo, user string, oldDents *[]*fsmgr.SeafDirent, newDents []*fsmgr.SeafDirent, replaceExisted bool, names *[]string) error {
+	fold := repoCaseInsensitive(repo.StoreID)
 	for _, dent := range newDents {
 		var replace bool
 		var uniqueName string
@@ -2521,10 +2527,17 @@ func addNewEntries(repo *repomgr.Repo, user string, oldDents *[]*fsmgr.SeafDiren
 			}
 		}
 
+		if replaceExisted && !replace && fold {
+			// An explicit name that differs from an existing one only by case.
+			if other := findCollision(*oldDents, dent.Name, "", true); other != "" {
+				return &nameCollisionError{Name: dent.Name, Existing: other}
+			}
+		}
+
 		if replace {
 			uniqueName = dent.Name
 		} else {
-			uniqueName = genUniqueName(dent.Name, *oldDents)
+			uniqueName = genUniqueName(dent.Name, *oldDents, fold)
 		}
 		if uniqueName != "" {
 			newDent := fsmgr.NewDirent(dent.ID, uniqueName, dent.Mode, dent.Mtime, user, dent.Size)
@@ -2541,7 +2554,7 @@ func addNewEntries(repo *repomgr.Repo, user string, oldDents *[]*fsmgr.SeafDiren
 	return nil
 }
 
-func genUniqueName(fileName string, entries []*fsmgr.SeafDirent) string {
+func genUniqueName(fileName string, entries []*fsmgr.SeafDirent, fold bool) string {
 	var uniqueName string
 	var name string
 	i := 1
@@ -2552,7 +2565,7 @@ func genUniqueName(fileName string, entries []*fsmgr.SeafDirent) string {
 		name = fileName[:dot]
 	}
 	uniqueName = fileName
-	for nameExists(entries, uniqueName) && i <= duplicateNamesCount {
+	for findCollision(entries, uniqueName, "", fold) != "" && i <= duplicateNamesCount {
 		if dot < 0 {
 			uniqueName = fmt.Sprintf("%s (%d)", name, i)
 		} else {

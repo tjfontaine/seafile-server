@@ -1142,6 +1142,9 @@ func putUpdateBranchCB(rsp http.ResponseWriter, r *http.Request) *appError {
 
 	go updateSizePool.AddTask(repoID)
 
+	// House fork: sync commits are never refused for case; log and count.
+	go checkSyncCommitCollisions(repo.StoreID, repoID, base, newCommit)
+
 	rsp.WriteHeader(http.StatusOK)
 	return nil
 }

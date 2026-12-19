@@ -1,6 +1,7 @@
 /* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
 
 #include "common.h"
+#include <jansson.h>
 
 #include <glib/gstdio.h>
 #include <sys/xattr.h>
@@ -47,6 +48,7 @@ static void
 load_repo (SeafRepoManager *manager, SeafRepo *repo);
 
 static int create_db_tables_if_not_exist (SeafRepoManager *mgr);
+static void house_create_tables (SeafRepoManager *mgr);
 
 static int save_branch_repo_map (SeafRepoManager *manager, SeafBranch *branch);
 
@@ -382,7 +384,183 @@ seaf_repo_manager_init (SeafRepoManager *mgr)
         return -1;
     }
 
+    house_create_tables (mgr);
+
     return 0;
+}
+
+/*
+ * House fork: opt-in, per-library case-insensitive names.
+ *
+ * A library listed in HouseRepoCaseInsensitive refuses a second name that
+ * differs from an existing one in the same folder only by case or Unicode
+ * normalization.  The comparison key is NFC(casefold(name)), full Unicode
+ * case folding as glib implements it; the Go fileserver computes the same
+ * key with golang.org/x/text (cases.Fold, norm.NFC), and
+ * tests/case_fold_vectors.json pins both.  The flag belongs to the
+ * library's storage (store_id), so a shared subfolder (a virtual repo)
+ * follows its library.
+ */
+static void
+house_create_tables (SeafRepoManager *mgr)
+{
+    /* Created whatever create_tables says: the table is ours, not
+     * upstream's, so no upstream schema script makes it. */
+    const char *sql;
+    int db_type = seaf_db_type (mgr->seaf->db);
+    if (db_type == SEAF_DB_TYPE_MYSQL)
+        sql = "CREATE TABLE IF NOT EXISTS HouseRepoCaseInsensitive ("
+            "repo_id CHAR(37) NOT NULL PRIMARY KEY, enabled_at BIGINT) ENGINE=INNODB";
+    else if (db_type == SEAF_DB_TYPE_SQLITE)
+        sql = "CREATE TABLE IF NOT EXISTS HouseRepoCaseInsensitive ("
+            "repo_id CHAR(37) NOT NULL PRIMARY KEY, enabled_at BIGINT)";
+    else
+        return;
+    if (seaf_db_query (mgr->seaf->db, sql) < 0)
+        seaf_warning ("[repo mgr] failed to create HouseRepoCaseInsensitive.\n");
+}
+
+char *
+seaf_house_fold_name (const char *name)
+{
+    char *folded, *nfc;
+    if (!name)
+        return NULL;
+    folded = g_utf8_casefold (name, -1);
+    if (!folded)
+        return g_strdup (name);
+    nfc = g_utf8_normalize (folded, -1, G_NORMALIZE_NFC);
+    g_free (folded);
+    return nfc ? nfc : g_strdup (name);
+}
+
+gboolean
+seaf_house_names_collide (const char *a, const char *b)
+{
+    char *ka, *kb;
+    gboolean ret;
+    if (strcmp (a, b) == 0)
+        return TRUE;
+    ka = seaf_house_fold_name (a);
+    kb = seaf_house_fold_name (b);
+    ret = (g_strcmp0 (ka, kb) == 0);
+    g_free (ka);
+    g_free (kb);
+    return ret;
+}
+
+typedef struct {
+    gint64 expires;
+    gboolean on;
+} HouseCaseCache;
+
+static GHashTable *house_case_cache = NULL;
+static GMutex house_case_lock;
+
+gboolean
+seaf_repo_manager_case_insensitive (SeafRepoManager *mgr, const char *store_id)
+{
+    HouseCaseCache *c;
+    gint64 now = g_get_monotonic_time ();
+    gboolean on, db_err = FALSE;
+
+    if (!store_id)
+        return FALSE;
+
+    g_mutex_lock (&house_case_lock);
+    if (!house_case_cache)
+        house_case_cache = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
+    c = g_hash_table_lookup (house_case_cache, store_id);
+    if (c && c->expires > now) {
+        on = c->on;
+        g_mutex_unlock (&house_case_lock);
+        return on;
+    }
+    g_mutex_unlock (&house_case_lock);
+
+    on = seaf_db_statement_exists (mgr->seaf->db,
+                                   "SELECT 1 FROM HouseRepoCaseInsensitive WHERE repo_id=?",
+                                   &db_err, 1, "string", store_id);
+    if (db_err)
+        on = FALSE;
+
+    g_mutex_lock (&house_case_lock);
+    c = g_new0 (HouseCaseCache, 1);
+    c->on = on;
+    c->expires = now + 5 * G_USEC_PER_SEC;
+    g_hash_table_replace (house_case_cache, g_strdup (store_id), c);
+    g_mutex_unlock (&house_case_lock);
+    return on;
+}
+
+int
+seaf_repo_manager_set_case_insensitive (SeafRepoManager *mgr,
+                                        const char *repo_id,
+                                        gboolean on,
+                                        GError **error)
+{
+    SeafRepo *repo = seaf_repo_manager_get_repo (mgr, repo_id);
+    char store_id[37];
+    int ret;
+
+    if (!repo) {
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS, "No such library");
+        return -1;
+    }
+    memcpy (store_id, repo->store_id, 37);
+    seaf_repo_unref (repo);
+
+    if (on) {
+        gboolean db_err = FALSE;
+        if (seaf_db_statement_exists (mgr->seaf->db,
+                                      "SELECT 1 FROM HouseRepoCaseInsensitive WHERE repo_id=?",
+                                      &db_err, 1, "string", store_id))
+            ret = 0;
+        else
+            ret = seaf_db_statement_query (mgr->seaf->db,
+                                           "INSERT INTO HouseRepoCaseInsensitive (repo_id, enabled_at) VALUES (?, ?)",
+                                           2, "string", store_id, "int64", (gint64) time (NULL));
+    } else {
+        ret = seaf_db_statement_query (mgr->seaf->db,
+                                       "DELETE FROM HouseRepoCaseInsensitive WHERE repo_id=?",
+                                       1, "string", store_id);
+    }
+    if (ret < 0) {
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_GENERAL, "Database error");
+        return -1;
+    }
+
+    g_mutex_lock (&house_case_lock);
+    if (house_case_cache)
+        g_hash_table_remove (house_case_cache, store_id);
+    g_mutex_unlock (&house_case_lock);
+    return 0;
+}
+
+/* The collision found by the last write in this thread, as JSON
+ * {"name", "existing"}; the RPC layer turns it into
+ * SEAF_ERR_NAME_COLLISION. */
+static GPrivate house_collision_key = G_PRIVATE_INIT (g_free);
+
+void
+seaf_house_note_collision (const char *name, const char *existing)
+{
+    json_t *o = json_object ();
+    char *dump;
+    json_object_set_new (o, "name", json_string (name));
+    json_object_set_new (o, "existing", json_string (existing));
+    dump = json_dumps (o, JSON_COMPACT);
+    json_decref (o);
+    g_private_replace (&house_collision_key, g_strdup (dump));
+    free (dump);
+}
+
+char *
+seaf_house_take_collision (void)
+{
+    char *c = g_strdup (g_private_get (&house_collision_key));
+    g_private_replace (&house_collision_key, NULL);
+    return c;
 }
 
 int

@@ -225,6 +225,22 @@ static void start_rpc_service (const char *seafile_dir,
                                      "seafile_rename_file",
                     searpc_signature_int__string_string_string_string_string());
 
+    /* House fork: per-library case-insensitive names. */
+    searpc_server_register_function ("seafserv-threaded-rpcserver",
+                                     seafile_set_repo_case_insensitive,
+                                     "seafile_set_repo_case_insensitive",
+                    searpc_signature_int__string_int());
+
+    searpc_server_register_function ("seafserv-threaded-rpcserver",
+                                     seafile_get_repo_case_insensitive,
+                                     "seafile_get_repo_case_insensitive",
+                    searpc_signature_int__string());
+
+    searpc_server_register_function ("seafserv-threaded-rpcserver",
+                                     seafile_house_fold_name,
+                                     "seafile_house_fold_name",
+                    searpc_signature_string__string());
+
     /* House fork: conditional rename, delete and move. */
     searpc_server_register_function ("seafserv-threaded-rpcserver",
                                      seafile_rename_file_if,

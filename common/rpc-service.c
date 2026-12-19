@@ -2580,6 +2580,23 @@ seafile_revert_on_server (const char *repo_id,
                                                error);
 }
 
+/* House fork: a write that refused a name differing only by case in a
+ * case-insensitive library left a note; report it as
+ * SEAF_ERR_NAME_COLLISION instead of the generic error. */
+static void
+house_collision_to_error (GError **error)
+{
+    char *c = seaf_house_take_collision ();
+    if (!c)
+        return;
+    if (error) {
+        g_clear_error (error);
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_NAME_COLLISION,
+                     HOUSE_NAME_COLLISION_PREFIX "%s", c);
+    }
+    g_free (c);
+}
+
 int
 seafile_post_file (const char *repo_id, const char *temp_file_path,
                    const char *parent_dir, const char *file_name,
@@ -2618,12 +2635,15 @@ seafile_post_file (const char *repo_id, const char *temp_file_path,
 
     rpath = format_dir_path (norm_parent_dir);
 
+    g_free (seaf_house_take_collision ());
     if (seaf_repo_manager_post_file (seaf->repo_mgr, repo_id,
                                      temp_file_path, rpath,
                                      norm_file_name, user,
                                      error) < 0) {
         ret = -1;
     }
+
+    house_collision_to_error (error);
 
 out:
     g_free (norm_parent_dir);
@@ -2727,6 +2747,7 @@ seafile_post_multi_files (const char *repo_id,
 
     rpath = format_dir_path (norm_parent_dir);
 
+    g_free (seaf_house_take_collision ());
     seaf_repo_manager_post_multi_files (seaf->repo_mgr,
                                         repo_id,
                                         rpath,
@@ -2738,6 +2759,8 @@ seafile_post_multi_files (const char *repo_id,
                                         &ret_json,
                                         NULL,
                                         error);
+
+    house_collision_to_error (error);
 
 out:
     g_free (norm_parent_dir);
@@ -2782,11 +2805,14 @@ seafile_put_file (const char *repo_id, const char *temp_file_path,
 
     rpath = format_dir_path (norm_parent_dir);
 
+    g_free (seaf_house_take_collision ());
     seaf_repo_manager_put_file (seaf->repo_mgr, repo_id,
                                 temp_file_path, rpath,
                                 norm_file_name, user, head_id,
                                 0,
                                 &new_file_id, error);
+
+    house_collision_to_error (error);
 
 out:
     g_free (norm_parent_dir);
@@ -3096,11 +3122,14 @@ seafile_copy_file (const char *src_repo_id,
     rsrc_dir = format_dir_path (norm_src_dir);
     rdst_dir = format_dir_path (norm_dst_dir);
 
+    g_free (seaf_house_take_collision ());
     ret = (GObject *)seaf_repo_manager_copy_multiple_files (seaf->repo_mgr,
                                                             src_repo_id, rsrc_dir, norm_src_filename,
                                                             dst_repo_id, rdst_dir, norm_dst_filename,
                                                             user, need_progress, synchronous,
                                                             error);
+
+    house_collision_to_error (error);
 
 out:
     g_free (norm_src_dir);
@@ -3173,11 +3202,14 @@ seafile_move_file (const char *src_repo_id,
     rsrc_dir = format_dir_path (norm_src_dir);
     rdst_dir = format_dir_path (norm_dst_dir);
 
+    g_free (seaf_house_take_collision ());
     ret = (GObject *)seaf_repo_manager_move_multiple_files (seaf->repo_mgr,
                                                             src_repo_id, rsrc_dir, norm_src_filename,
                                                             dst_repo_id, rdst_dir, norm_dst_filename,
                                                             replace, user, need_progress, synchronous,
                                                             error);
+
+    house_collision_to_error (error);
 
 out:
     g_free (norm_src_dir);
@@ -3385,6 +3417,46 @@ seafile_move_file_if (const char *src_repo_id,
                              replace, user, need_progress, synchronous, error);
     house_preconds_finish (ret == NULL, error);
     return ret;
+}
+
+/* House fork: per-library case-insensitive names. */
+int
+seafile_set_repo_case_insensitive (const char *repo_id, int on, GError **error)
+{
+    if (!repo_id || !is_uuid_valid (repo_id)) {
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS, "Invalid repo id");
+        return -1;
+    }
+    return seaf_repo_manager_set_case_insensitive (seaf->repo_mgr, repo_id, on != 0, error);
+}
+
+int
+seafile_get_repo_case_insensitive (const char *repo_id, GError **error)
+{
+    SeafRepo *repo;
+    int ret;
+    if (!repo_id || !is_uuid_valid (repo_id)) {
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS, "Invalid repo id");
+        return -1;
+    }
+    repo = seaf_repo_manager_get_repo (seaf->repo_mgr, repo_id);
+    if (!repo) {
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS, "No such library");
+        return -1;
+    }
+    ret = seaf_repo_manager_case_insensitive (seaf->repo_mgr, repo->store_id) ? 1 : 0;
+    seaf_repo_unref (repo);
+    return ret;
+}
+
+char *
+seafile_house_fold_name (const char *name, GError **error)
+{
+    if (!name || !g_utf8_validate (name, -1, NULL)) {
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS, "Invalid name");
+        return NULL;
+    }
+    return seaf_house_fold_name (name);
 }
 
 int

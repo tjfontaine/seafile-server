@@ -99,15 +99,60 @@ filename_exists (GList *entries, const char *filename)
     return FALSE;
 }
 
+/* House fork: the entry whose name collides with @name in a
+ * case-insensitive library (an exact match always collides), ignoring the
+ * entry named @ignore (a rename of a name to a different case of itself).
+ * Returns the existing name, or NULL. */
+static const char *
+house_find_collision (GList *entries, const char *name, const char *ignore,
+                      gboolean fold)
+{
+    GList *ptr;
+    SeafDirent *dent;
+    char *key;
+    const char *found = NULL;
+
+    for (ptr = entries; ptr != NULL; ptr = ptr->next) {
+        dent = ptr->data;
+        if (strcmp (dent->name, name) == 0 &&
+            !(ignore && strcmp (dent->name, ignore) == 0))
+            return dent->name;
+    }
+    if (!fold)
+        return NULL;
+
+    key = seaf_house_fold_name (name);
+    for (ptr = entries; ptr != NULL; ptr = ptr->next) {
+        char *k;
+        dent = ptr->data;
+        if (ignore && strcmp (dent->name, ignore) == 0)
+            continue;
+        k = seaf_house_fold_name (dent->name);
+        if (g_strcmp0 (k, key) == 0)
+            found = dent->name;
+        g_free (k);
+        if (found)
+            break;
+    }
+    g_free (key);
+    return found;
+}
+
+static inline gboolean
+house_fold (SeafRepo *repo)
+{
+    return seaf_repo_manager_case_insensitive (seaf->repo_mgr, repo->store_id);
+}
+
 static char *
-generate_unique_filename (const char *file, GList *entries)
+generate_unique_filename (const char *file, GList *entries, gboolean fold)
 {
     int i = 1;
     char *name, *ext, *unique_name;
 
     unique_name = g_strdup(file);
     split_filename (unique_name, &name, &ext);
-    while (filename_exists (entries, unique_name) && i <= DUPLICATE_NAMES_COUNT) {
+    while (house_find_collision (entries, unique_name, NULL, fold) && i <= DUPLICATE_NAMES_COUNT) {
         g_free (unique_name);
         if (ext)
             unique_name = g_strdup_printf ("%s (%d).%s", name, i, ext);
@@ -179,7 +224,18 @@ post_file_recursive (SeafRepo *repo,
             goto out;
         }
 
-        unique_name = generate_unique_filename (newdent->name, olddir->entries);
+        if (replace_existed && house_fold (repo)) {
+            const char *other = house_find_collision (olddir->entries, newdent->name,
+                                                      NULL, TRUE);
+            if (other) {
+                /* An explicit name that differs only by case: refuse. */
+                seaf_house_note_collision (newdent->name, other);
+                goto out;
+            }
+        }
+
+        unique_name = generate_unique_filename (newdent->name, olddir->entries,
+                                                house_fold (repo));
         if (!unique_name)
             goto out;
         dent_dup = seaf_dirent_new (newdent->version,
@@ -388,6 +444,34 @@ check_file_exists (const char *store_id,
                          "file does not exist");                        \
             ret = -1;                                                   \
             goto out;                                                   \
+        }                                                               \
+    } while (0);
+
+/* House fork: in a case-insensitive library, refuse @filename if another
+ * entry of @parent_dir (other than @ignore) folds to the same key. */
+#define FAIL_IF_NAME_COLLIDES(repo,root_id,parent_dir,filename,ignore)  \
+    do {                                                                \
+        if (house_fold (repo)) {                                        \
+            SeafDir *_d = seaf_fs_manager_get_seafdir_by_path (seaf->fs_mgr, \
+                              (repo)->store_id, (repo)->version, (root_id), \
+                              (parent_dir), NULL);                      \
+            const char *_o = _d ? house_find_collision (_d->entries, (filename), \
+                                                        (ignore), TRUE) : NULL; \
+            if (_o) {                                                   \
+                json_t *_j = json_object ();                            \
+                char *_s;                                               \
+                json_object_set_new (_j, "name", json_string (filename)); \
+                json_object_set_new (_j, "existing", json_string (_o)); \
+                _s = json_dumps (_j, JSON_COMPACT);                     \
+                json_decref (_j);                                       \
+                g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_NAME_COLLISION, \
+                             HOUSE_NAME_COLLISION_PREFIX "%s", _s);     \
+                free (_s);                                              \
+                seaf_dir_free (_d);                                     \
+                ret = -1;                                               \
+                goto out;                                               \
+            }                                                           \
+            if (_d) seaf_dir_free (_d);                                 \
         }                                                               \
     } while (0);
 
@@ -1041,10 +1125,19 @@ add_new_entries (SeafRepo *repo, const char *user, GList **entries,
             }
         }
 
+        if (!replace && replace_existed && house_fold (repo)) {
+            const char *other = house_find_collision (*entries, dent->name, NULL, TRUE);
+            if (other) {
+                seaf_house_note_collision (dent->name, other);
+                return -1;
+            }
+        }
+
         if (replace)
             unique_name = g_strdup (dent->name);
         else
-            unique_name = generate_unique_filename (dent->name, *entries);
+            unique_name = generate_unique_filename (dent->name, *entries,
+                                                    house_fold (repo));
 
         if (unique_name != NULL) {
             newdent = seaf_dirent_new (dir_version_from_repo_version(repo->version),
@@ -1307,7 +1400,7 @@ check_files_with_same_name (SeafRepo *repo, const char *parent_dir, GList *filen
     for (ptr = filenames; ptr; ptr = ptr->next) {
         char *name = ptr->data;
         char *unique_name = NULL;
-        unique_name = generate_unique_filename (name, dir->entries);
+        unique_name = generate_unique_filename (name, dir->entries, house_fold (repo));
         if (!unique_name) {
             ret = TRUE;
             goto out;
@@ -4131,6 +4224,7 @@ seaf_repo_manager_post_dir (SeafRepoManager *mgr,
 
     FAIL_IF_FILE_EXISTS(repo->store_id, repo->version,
                         head_commit->root_id, canon_path, new_dir_name, NULL);
+    FAIL_IF_NAME_COLLIDES(repo, head_commit->root_id, canon_path, new_dir_name, NULL);
 
     if (!new_dent) {
         new_dent = seaf_dirent_new (dir_version_from_repo_version(repo->version),
@@ -4204,6 +4298,7 @@ seaf_repo_manager_post_empty_file (SeafRepoManager *mgr,
 
     FAIL_IF_FILE_EXISTS(repo->store_id, repo->version,
                         head_commit->root_id, canon_path, new_file_name, NULL);
+    FAIL_IF_NAME_COLLIDES(repo, head_commit->root_id, canon_path, new_file_name, NULL);
 
     if (!new_dent) {
         new_dent = seaf_dirent_new (dir_version_from_repo_version(repo->version),
@@ -4399,6 +4494,7 @@ seaf_repo_manager_rename_file (SeafRepoManager *mgr,
                             head_commit->root_id, canon_path, oldname, &mode);
     FAIL_IF_FILE_EXISTS(repo->store_id, repo->version,
                         head_commit->root_id, canon_path, newname, NULL);
+    FAIL_IF_NAME_COLLIDES(repo, head_commit->root_id, canon_path, newname, oldname);
 
     root_id = do_rename_file (repo, head_commit->root_id, canon_path,
                               oldname, newname);

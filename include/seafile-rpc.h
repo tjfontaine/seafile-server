@@ -816,6 +816,16 @@ seafile_rename_file (const char *repo_id,
                      const char *user,
                      GError **error);
 
+/* House fork: per-library case-insensitive names (see rpc-service.c). */
+int
+seafile_set_repo_case_insensitive (const char *repo_id, int on, GError **error);
+
+int
+seafile_get_repo_case_insensitive (const char *repo_id, GError **error);
+
+char *
+seafile_house_fold_name (const char *name, GError **error);
+
 /* House fork: conditional rename, delete and move (see rpc-service.c). */
 int
 seafile_rename_file_if (const char *repo_id,

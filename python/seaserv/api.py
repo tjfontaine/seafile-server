@@ -28,6 +28,20 @@ def _preconds_json(preconditions):
     return _json.dumps(items)
 
 
+HOUSE_NAME_COLLISION_PREFIX = 'HOUSE_NAME_COLLISION '
+
+
+def name_collision(exc):
+    import json as _json
+    msg = getattr(exc, 'msg', None) or (exc.args[0] if getattr(exc, 'args', None) else '')
+    if not isinstance(msg, str) or not msg.startswith(HOUSE_NAME_COLLISION_PREFIX):
+        return None
+    try:
+        return _json.loads(msg[len(HOUSE_NAME_COLLISION_PREFIX):])
+    except ValueError:
+        return None
+
+
 def precondition_failure(exc):
     import json as _json
     msg = getattr(exc, 'msg', None) or (exc.args[0] if getattr(exc, 'args', None) else '')
@@ -377,6 +391,25 @@ class SeafileAPI(object):
                                                         _preconds_json(preconditions))
         return seafserv_threaded_rpc.rename_file(repo_id, parent_dir,
                                                  oldname, newname, username)
+
+    # House fork: per-library case-insensitive names.
+    def set_repo_case_insensitive(self, repo_id, on):
+        """Turn the library's case-insensitive names on or off (a shared
+        subfolder follows its library)."""
+        return seafserv_threaded_rpc.set_repo_case_insensitive(repo_id, 1 if on else 0)
+
+    def get_repo_case_insensitive(self, repo_id):
+        return seafserv_threaded_rpc.get_repo_case_insensitive(repo_id) == 1
+
+    def house_fold_name(self, name):
+        """The key two names are compared by: NFC(casefold(name))."""
+        return seafserv_threaded_rpc.house_fold_name(name)
+
+    @staticmethod
+    def name_collision(exc):
+        """If `exc` is a refused name in a case-insensitive library,
+        {"name", "existing"}; otherwise None."""
+        return name_collision(exc)
 
     @staticmethod
     def precondition_failure(exc):

@@ -495,6 +495,28 @@ seaf_repo_manager_move_multiple_files (SeafRepoManager *mgr,
                                        int synchronous,
                                        GError **error);
 
+/* House fork: opt-in, per-library case-insensitive names (repo-mgr.c). */
+char *
+seaf_house_fold_name (const char *name);
+
+gboolean
+seaf_house_names_collide (const char *a, const char *b);
+
+gboolean
+seaf_repo_manager_case_insensitive (SeafRepoManager *mgr, const char *store_id);
+
+int
+seaf_repo_manager_set_case_insensitive (SeafRepoManager *mgr,
+                                        const char *repo_id,
+                                        gboolean on,
+                                        GError **error);
+
+void
+seaf_house_note_collision (const char *name, const char *existing);
+
+char *
+seaf_house_take_collision (void);
+
 /* House fork: conditional operations.  begin stores a JSON list
  * [{"path": "/a/b", "id": "<40 hex>"}, ...] for repo_id in thread-local
  * state and checks it against the current head; every commit to that repo

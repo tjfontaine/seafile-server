@@ -520,6 +520,12 @@ func commitUploadSession(rsp http.ResponseWriter, r *http.Request, s *uploadSess
 		// Back to open: the data is still there, the client may retry or cancel.
 		s.State = sessionOpen
 		saveSession(s)
+		var nc *nameCollisionError
+		if appErr.Message == "name_collision" && errors.As(appErr.Error, &nc) {
+			return sessionError(rsp, http.StatusConflict, "name_collision",
+				"a file or folder with this name exists (names in this library ignore case)",
+				map[string]interface{}{"name": nc.Name, "existing": nc.Existing})
+		}
 		if appErr.Code == http.StatusConflict && appErr.Message == "" {
 			extra := map[string]interface{}{"current_file_id": nil}
 			if cur != "" {
@@ -618,10 +624,20 @@ func commitSessionFile(r *http.Request, s *uploadSession, dataPath string, retry
 			return "", cur, false, &appError{nil, "", http.StatusConflict}
 		case s.ExpectedFileID == "" && !s.Replace && cur != "":
 			return "", cur, false, &appError{nil, "", http.StatusConflict}
+		case s.ExpectedFileID == "" && !s.Replace && repoCaseInsensitive(repo.StoreID):
+			if d, err := fsmgr.GetSeafdirByPath(repo.StoreID, head.RootID, canonPath); err == nil {
+				if other := findCollision(d.Entries, s.FileName, "", true); other != "" {
+					return "", "", false, &appError{&nameCollisionError{Name: s.FileName, Existing: other}, "name_collision", http.StatusConflict}
+				}
+			}
 		}
 		var names []string
 		rootID, err := doPostMultiFiles(repo, head.RootID, canonPath, []*fsmgr.SeafDirent{dent}, s.User, true, &names)
 		if err != nil {
+			var nc *nameCollisionError
+			if errors.As(err, &nc) {
+				return "", "", false, &appError{nc, "name_collision", http.StatusConflict}
+			}
 			return "", "", false, &appError{fmt.Errorf("failed to put file %s to %s in repo %s: %v", s.FileName, canonPath, repo.ID, err), "", http.StatusInternalServerError}
 		}
 		_, err = genNewCommit(repo, head, rootID, s.User, desc, false, gcID, true)

@@ -1,0 +1,120 @@
+{
+ "about": "House fork: case-insensitive library names. key = NFC(casefold(name)), full Unicode case folding, no Turkish tailoring. Both seaf-server (glib) and the Go fileserver (golang.org/x/text) must give these keys.",
+ "groups": [
+  {
+   "why": "German sharp s: full folding maps ß and ẞ to ss",
+   "same": [
+    "Straße",
+    "STRASSE",
+    "strasse",
+    "STRAẞE"
+   ],
+   "key": "strasse"
+  },
+  {
+   "why": "NFD and NFC spellings of é are one name",
+   "same": [
+    "été",
+    "été",
+    "ÉTÉ",
+    "ÉTÉ"
+   ],
+   "key": "été"
+  },
+  {
+   "why": "the fi ligature folds to fi",
+   "same": [
+    "ﬁle.txt",
+    "FILE.txt",
+    "file.txt"
+   ],
+   "key": "file.txt"
+  },
+  {
+   "why": "Greek final sigma",
+   "same": [
+    "ΣΟΦΟΣ",
+    "σοφος",
+    "σοφοσ"
+   ],
+   "key": "σοφοσ"
+  },
+  {
+   "why": "Kelvin and Angstrom signs",
+   "same": [
+    "Kelvin",
+    "kelvin"
+   ],
+   "key": "kelvin"
+  },
+  {
+   "why": "Angstrom sign is NFC Å",
+   "same": [
+    "Ångstrom",
+    "Ångstrom",
+    "ångstrom"
+   ],
+   "key": "ångstrom"
+  },
+  {
+   "why": "dotted capital I folds to i + combining dot (no Turkish tailoring)",
+   "same": [
+    "İstanbul",
+    "i̇stanbul"
+   ],
+   "key": "i̇stanbul"
+  },
+  {
+   "why": "plain ASCII",
+   "same": [
+    "Report.PDF",
+    "report.pdf",
+    "REPORT.pdf"
+   ],
+   "key": "report.pdf"
+  },
+  {
+   "why": "emoji names keep their case rule",
+   "same": [
+    "😀 Smile.txt",
+    "😀 smile.txt"
+   ],
+   "key": "😀 smile.txt"
+  },
+  {
+   "why": "fullwidth letters",
+   "same": [
+    "Ａ",
+    "ａ"
+   ],
+   "key": "ａ"
+  }
+ ],
+ "distinct": [
+  {
+   "why": "Turkish: dotted capital I is not plain i",
+   "a": "İstanbul",
+   "b": "istanbul"
+  },
+  {
+   "why": "Turkish: dotless i is its own letter",
+   "a": "ıstanbul",
+   "b": "istanbul"
+  },
+  {
+   "why": "Turkish: dotless i is not capital I",
+   "a": "ıstanbul",
+   "b": "ISTANBUL"
+  },
+  {
+   "why": "Cherokee: glib and x/text both leave U+13A0 and U+AB70 apart (simple lowercase vs fold)",
+   "a": "Ꭰ",
+   "b": "ꭰ"
+  },
+  {
+   "why": "different names",
+   "a": "a.txt",
+   "b": "b.txt"
+  }
+ ]
+}
