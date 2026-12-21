@@ -38,22 +38,40 @@ func TestCommitBlocksRejectsWrongFileSize(t *testing.T) {
 	commitBlocksSetup(t)
 	ids := putTestBlocks(t, 1<<20, 3000)
 	for _, size := range []int64{0, 1<<20 + 2999, 1<<20 + 3001, 5 << 20} {
-		if _, appErr := indexExistedFileBlocks(blkbufTestRepo, 1, ids, size); appErr == nil || appErr.Code != http.StatusBadRequest {
+		if _, appErr := indexExistedFileBlocks(blkbufTestRepo, 1, ids, size, false); appErr == nil || appErr.Code != http.StatusBadRequest {
 			t.Fatalf("file_size %d for %d bytes of blocks: want 400, got %+v", size, 1<<20+3000, appErr)
 		}
 	}
-	id, appErr := indexExistedFileBlocks(blkbufTestRepo, 1, ids, 1<<20+3000)
+	id, appErr := indexExistedFileBlocks(blkbufTestRepo, 1, ids, 1<<20+3000, false)
 	if appErr != nil || len(id) != 40 {
 		t.Fatalf("right size refused: %v %q", appErr, id)
 	}
 }
 
+func TestCommitBlocksEncryptedAllowsPKCS7Padding(t *testing.T) {
+	commitBlocksSetup(t)
+	ids := putTestBlocks(t, 80) // e.g. 75-byte plaintext + 5-byte PKCS7 padding
+	if id, appErr := indexExistedFileBlocks(blkbufTestRepo, 1, ids, 75, true); appErr != nil || len(id) != 40 {
+		t.Fatalf("valid encrypted size refused: %v %q", appErr, id)
+	}
+	if _, appErr := indexExistedFileBlocks(blkbufTestRepo, 1, ids, 81, true); appErr == nil || appErr.Code != http.StatusBadRequest {
+		t.Fatalf("plaintext > cipher size: want 400, got %+v", appErr)
+	}
+	if _, appErr := indexExistedFileBlocks(blkbufTestRepo, 1, ids, 60, true); appErr == nil || appErr.Code != http.StatusBadRequest {
+		t.Fatalf("excessive padding (>16/block): want 400, got %+v", appErr)
+	}
+	bad := putTestBlocks(t, 75) // not a multiple of 16
+	if _, appErr := indexExistedFileBlocks(blkbufTestRepo, 1, bad, 75, true); appErr == nil || appErr.Code != http.StatusBadRequest {
+		t.Fatalf("unaligned encrypted block: want 400, got %+v", appErr)
+	}
+}
+
 func TestCommitBlocksEmptyFileMustHaveSizeZero(t *testing.T) {
 	commitBlocksSetup(t)
-	if _, appErr := indexExistedFileBlocks(blkbufTestRepo, 1, nil, 10); appErr == nil || appErr.Code != http.StatusBadRequest {
+	if _, appErr := indexExistedFileBlocks(blkbufTestRepo, 1, nil, 10, false); appErr == nil || appErr.Code != http.StatusBadRequest {
 		t.Fatalf("no blocks with file_size 10: want 400, got %+v", appErr)
 	}
-	if id, appErr := indexExistedFileBlocks(blkbufTestRepo, 1, nil, 0); appErr != nil || id != fsmgr.EmptySha1 {
+	if id, appErr := indexExistedFileBlocks(blkbufTestRepo, 1, nil, 0, false); appErr != nil || id != fsmgr.EmptySha1 {
 		t.Fatalf("empty file refused: %v %q", appErr, id)
 	}
 }
@@ -62,7 +80,7 @@ func TestCommitBlocksMissingBlock(t *testing.T) {
 	commitBlocksSetup(t)
 	ids := putTestBlocks(t, 100)
 	ids = append(ids, "0123456789012345678901234567890123456789")
-	if _, appErr := indexExistedFileBlocks(blkbufTestRepo, 1, ids, 200); appErr == nil || appErr.Code != seafHTTPResBlockMissing {
+	if _, appErr := indexExistedFileBlocks(blkbufTestRepo, 1, ids, 200, false); appErr == nil || appErr.Code != seafHTTPResBlockMissing {
 		t.Fatalf("missing block: want %d, got %+v", seafHTTPResBlockMissing, appErr)
 	}
 }
@@ -71,7 +89,7 @@ func TestCommitBlocksMissingBlock(t *testing.T) {
 func TestCommitBlocksExpectedFileID(t *testing.T) {
 	commitBlocksSetup(t)
 	ids := putTestBlocks(t, 4096)
-	fileID, appErr := indexExistedFileBlocks(blkbufTestRepo, 1, ids, 4096)
+	fileID, appErr := indexExistedFileBlocks(blkbufTestRepo, 1, ids, 4096, false)
 	if appErr != nil {
 		t.Fatal(appErr)
 	}

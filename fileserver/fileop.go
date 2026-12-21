@@ -3815,7 +3815,7 @@ func commitFileBlocks(rsp http.ResponseWriter, repoID, parentDir, fileName, bloc
 		return "", &appError{err, "", http.StatusInternalServerError}
 	}
 
-	fileID, appErr := indexExistedFileBlocks(repo.StoreID, repo.Version, blkIDs, fileSize)
+	fileID, appErr := indexExistedFileBlocks(repo.StoreID, repo.Version, blkIDs, fileSize, repo.IsEncrypted)
 	if appErr != nil {
 		return "", appErr
 	}
@@ -3910,7 +3910,9 @@ func checkQuotaBeforeCommitBlocks(storeID string, blockIDs []string) *appError {
 // library's store (the origin library's for a sub-library), where its blocks and fs objects live.
 // The client-supplied fileSize must equal the blocks' total size: otherwise the file would be listed
 // with one size and served with another, and every download of it would end short.
-func indexExistedFileBlocks(storeID string, version int, blkIDs []string, fileSize int64) (string, *appError) {
+// For encrypted libraries, each block is AES-encrypted with PKCS7 padding (multiple of 16 bytes,
+// 1..16 bytes of padding per block), so total must lie in [fileSize, fileSize+16*len(blkIDs)].
+func indexExistedFileBlocks(storeID string, version int, blkIDs []string, fileSize int64, encrypted bool) (string, *appError) {
 	if len(blkIDs) == 0 {
 		if fileSize != 0 {
 			msg := fmt.Sprintf("file_size %d does not match the blocks' total size 0.\n", fileSize)
@@ -3930,9 +3932,18 @@ func indexExistedFileBlocks(storeID string, version int, blkIDs []string, fileSi
 			err := fmt.Errorf("failed to stat block %s: %v", blkID, err)
 			return "", &appError{err, "", seafHTTPResBlockMissing}
 		}
+		if encrypted && size%16 != 0 {
+			msg := fmt.Sprintf("encrypted block %s size %d is not a multiple of 16.\n", blkID, size)
+			return "", &appError{nil, msg, http.StatusBadRequest}
+		}
 		total += size
 	}
-	if total != fileSize {
+	if encrypted {
+		if total < fileSize || total > fileSize+int64(len(blkIDs))*16 {
+			msg := fmt.Sprintf("file_size %d does not match the encrypted blocks' total size %d.\n", fileSize, total)
+			return "", &appError{nil, msg, http.StatusBadRequest}
+		}
+	} else if total != fileSize {
 		msg := fmt.Sprintf("file_size %d does not match the blocks' total size %d.\n", fileSize, total)
 		return "", &appError{nil, msg, http.StatusBadRequest}
 	}
