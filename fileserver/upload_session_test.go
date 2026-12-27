@@ -210,7 +210,9 @@ func TestUploadSessionCancelAndExpiry(t *testing.T) {
 	if code, _ := e.do("GET", sessTokA, "", sid, nil, nil); code != http.StatusNotFound {
 		t.Fatalf("expired session answered %d", code)
 	}
-	_, s = e.create(sessTokA, map[string]interface{}{"parent_dir": "/docs", "file_name": "c", "size": 3})
+	if code, _ := e.create(sessTokA, map[string]interface{}{"parent_dir": "/docs", "file_name": "c", "size": 3}); code != http.StatusCreated {
+		t.Fatalf("create before expiry sweep: %d", code)
+	}
 	e.now = e.now.Add(3601 * time.Second)
 	if n := sweepUploadSessions(); n != 1 {
 		t.Fatalf("sweep removed %d, want 1", n)

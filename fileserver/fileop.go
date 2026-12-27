@@ -2576,16 +2576,6 @@ func genUniqueName(fileName string, entries []*fsmgr.SeafDirent, fold bool) stri
 	return ""
 }
 
-func nameExists(entries []*fsmgr.SeafDirent, fileName string) bool {
-	for _, entry := range entries {
-		if entry.Name == fileName {
-			return true
-		}
-	}
-
-	return false
-}
-
 func shouldIgnore(fileName string) bool {
 	parts := strings.Split(fileName, "/")
 	for _, name := range parts {

@@ -19,13 +19,12 @@ import (
 const tbs = 1 << 23
 
 type upTest struct {
-	t       *testing.T
-	data    []byte
-	tmp     string
-	gotIDs  []string
-	gc      string
-	elig    bool
-	dataDir string
+	t      *testing.T
+	data   []byte
+	tmp    string
+	gotIDs []string
+	gc     string
+	elig   bool
 }
 
 func newUpTest(t *testing.T, size int) *upTest {
