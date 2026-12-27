@@ -115,9 +115,9 @@ func metricsHandler() {
 
 func MetricMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		req := metricMgr.AddReq(r.URL.Path, r.Method)
+		req := metricMgr.AddReq("", r.Method)
+		defer metricMgr.DecReq(req)
 		next.ServeHTTP(w, r)
-		metricMgr.DecReq(req)
 	})
 }
 
@@ -151,6 +151,17 @@ func publishMetrics() error {
 	err = publishRedisMsg(RedisChannel, data)
 	if err != nil {
 		return err
+	}
+	for name, value := range handlerTotals() {
+		msg.MetricName, msg.MetricValue, msg.MetricType = name, value, "counter"
+		msg.MetricHelp = "Cumulative fileserver handler statistic since startup."
+		data, err := json.Marshal(msg)
+		if err != nil {
+			return err
+		}
+		if err := publishRedisMsg(RedisChannel, data); err != nil {
+			return err
+		}
 	}
 
 	return nil

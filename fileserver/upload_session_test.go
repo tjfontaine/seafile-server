@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/haiwen/seafile-server/fileserver/option"
+	"github.com/haiwen/seafile-server/fileserver/repomgr"
 )
 
 const (
@@ -33,6 +34,9 @@ type sessionTestEnv struct {
 
 func newSessionTestEnv(t *testing.T) *sessionTestEnv {
 	e := &sessionTestEnv{t: t, files: map[string]string{}, now: time.Unix(1_800_000_000, 0)}
+	oldGetRepo := sessionGetRepo
+	t.Cleanup(func() { sessionGetRepo = oldGetRepo })
+	sessionGetRepo = func(id string) *repomgr.Repo { return &repomgr.Repo{ID: id, StoreID: blkbufTestRepo, Version: 1} }
 	oldDir, oldAuth, oldQuota, oldCommit, oldNow, oldW := absDataDir, sessionAuthorize, sessionCheckQuota, sessionCommitFile, sessionNow, sessionRepoWritable
 	oldChunk, oldTTL, oldMax := option.UploadSessionMaxChunk, option.UploadSessionTTL, option.UploadSessionMaxPerUser
 	t.Cleanup(func() {
@@ -57,13 +61,13 @@ func newSessionTestEnv(t *testing.T) *sessionTestEnv {
 		}
 		return nil, &appError{nil, "Access token not found", http.StatusForbidden}
 	}
+	commitBlocksSetup(t)
 	sessionCommitFile = func(r *http.Request, s *uploadSession, dataPath string, retry bool) (string, string, bool, *appError) {
-		data, err := os.ReadFile(dataPath)
-		if err != nil {
-			return "", "", false, &appError{err, "", http.StatusInternalServerError}
+		u, appErr := indexSessionData(r, s, sessionGetRepo(s.RepoID), dataPath)
+		if appErr != nil {
+			return "", "", false, appErr
 		}
-		sum := sha256.Sum256(data)
-		id := hex.EncodeToString(sum[:20])
+		id := u.id
 		path := s.ParentDir + "/" + s.FileName
 		cur := e.files[path]
 		if retry && cur == id {

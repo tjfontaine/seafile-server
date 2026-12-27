@@ -393,6 +393,10 @@ func newHTTPRouter() *mux.Router {
 		appHandler(checkFSCB))
 	r.Handle("/repo/{repoid:[\\da-z]{8}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{12}}/check-blocks{slash:\\/?}",
 		appHandler(checkBlockCB))
+	r.Handle("/repo/{repoid:[\\da-z]{8}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{12}}/file-sha256{slash:\\/?}",
+		appHandler(fileDigestCB))
+	r.Handle("/repo/{repoid:[\\da-z]{8}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{12}}/provider-journal{slash:\\/?}",
+		appHandler(providerJournalCB))
 	r.Handle("/repo/{repoid:[\\da-z]{8}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{12}}/recv-fs{slash:\\/?}",
 		appHandler(recvFSCB))
 	r.Handle("/repo/{repoid:[\\da-z]{8}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{12}}/quota-check{slash:\\/?}",
@@ -447,9 +451,18 @@ type appError struct {
 type appHandler func(http.ResponseWriter, *http.Request) *appError
 
 func (fn appHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	code := http.StatusOK
+	defer func() { metrics.RecordHandler(code, time.Since(started)) }()
 	if e := fn(w, r); e != nil {
+		code = e.Code
 		if e.Error != nil && e.Code == http.StatusInternalServerError {
-			log.Errorf("path %s internal server error: %v\n", r.URL.Path, e.Error)
+			// Upload URLs contain credentials and backend errors can include paths.
+			route := "unmatched"
+			if matched := mux.CurrentRoute(r); matched != nil {
+				route, _ = matched.GetPathTemplate()
+			}
+			log.Errorf("internal server error: route=%s type=%T", route, e.Error)
 		}
 		http.Error(w, e.Message, e.Code)
 	}

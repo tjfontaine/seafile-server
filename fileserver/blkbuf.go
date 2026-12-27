@@ -26,36 +26,46 @@ const hashChunk = 256 << 10
 // upload-raw-blks path. Seafile blocks are at most ~10 MiB (CDC max).
 const maxRawBlockSize = 64 << 20
 
-var blockBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 0, int(option.FixedBlockSize))
-		return &b
-	},
+var blockPools [4]sync.Pool
+
+// Small files and final blocks should not pin a full indexing block per writer.
+func blockClass(size int64) (*sync.Pool, int64) {
+	fixed := int64(option.FixedBlockSize)
+	if size > fixed {
+		return nil, size
+	}
+	for i, capacity := range [...]int64{4 << 10, 64 << 10, 1 << 20, fixed} {
+		if size <= capacity && capacity <= fixed {
+			return &blockPools[i], capacity
+		}
+	}
+	return nil, size
 }
 
 // getBlockBuf returns a buffer of length size. Buffers up to FixedBlockSize
 // come from the pool; larger ones are allocated and not pooled.
 func getBlockBuf(size int64) *[]byte {
-	if size <= int64(option.FixedBlockSize) {
-		bp := blockBufPool.Get().(*[]byte)
-		if int64(cap(*bp)) >= size {
+	pool, capacity := blockClass(size)
+	if pool != nil {
+		if bp, ok := pool.Get().(*[]byte); ok && int64(cap(*bp)) == capacity {
 			*bp = (*bp)[:size]
 			return bp
 		}
-		// FixedBlockSize changed since the buffer was made; drop it.
 	}
-	b := make([]byte, size)
+	b := make([]byte, size, capacity)
 	return &b
 }
 
 // putBlockBuf returns a buffer to the pool. The caller must not keep any
 // reference to its contents.
 func putBlockBuf(bp *[]byte) {
-	if bp == nil || cap(*bp) != int(option.FixedBlockSize) {
+	if bp == nil {
 		return
 	}
-	*bp = (*bp)[:0]
-	blockBufPool.Put(bp)
+	if pool, capacity := blockClass(int64(cap(*bp))); pool != nil && int64(cap(*bp)) == capacity {
+		*bp = (*bp)[:0]
+		pool.Put(bp)
+	}
 }
 
 // sha1Chunked is sha1.Sum(p), fed in hashChunk pieces.
@@ -78,30 +88,43 @@ func sha1Chunked(p []byte) [sha1.Size]byte {
 // it fits, else into a new buffer, up to maxRawBlockSize. The returned slice
 // aliases *bp when it fits; call putBlockBuf(bp) when done with it.
 func readBlockPart(r io.Reader) (data []byte, bp *[]byte, err error) {
-	bp = getBlockBuf(int64(option.FixedBlockSize))
-	buf := (*bp)[:cap(*bp)]
-	n, err := io.ReadFull(r, buf)
-	if err == io.EOF || err == io.ErrUnexpectedEOF {
-		return buf[:n], bp, nil
+	bp = getBlockBuf(64 << 10)
+	n := 0
+	var probe [1]byte
+	for {
+		buf := *bp
+		k, err := io.ReadFull(r, buf[n:])
+		n += k
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return buf[:n], bp, nil
+		}
+		if err != nil {
+			return nil, bp, err
+		}
+		// Probe first: exact-size blocks must not trigger another allocation.
+		if _, err = io.ReadFull(r, probe[:]); err == io.EOF {
+			return buf, bp, nil
+		} else if err != nil {
+			return nil, bp, err
+		}
+		if n == maxRawBlockSize {
+			return nil, bp, errBlockTooLarge
+		}
+		// Grow through the fixed and CDC sizes, then geometrically. Never
+		// keep both an unbounded tail and a second assembled copy.
+		next := min(2*n, maxRawBlockSize)
+		if fixed := int(option.FixedBlockSize); n < fixed && fixed <= 10<<20 {
+			next = fixed
+		} else if n < 10<<20 {
+			next = 10 << 20
+		}
+		larger := getBlockBuf(int64(next))
+		copy(*larger, buf)
+		putBlockBuf(bp)
+		bp = larger
+		(*bp)[n] = probe[0]
+		n++
 	}
-	if err != nil {
-		return nil, bp, err
-	}
-	// Pooled buffer is full: the part is larger than FixedBlockSize.
-	rest, err := io.ReadAll(io.LimitReader(r, int64(maxRawBlockSize-n)+1))
-	if err != nil {
-		return nil, bp, err
-	}
-	if n+len(rest) > maxRawBlockSize {
-		return nil, bp, errBlockTooLarge
-	}
-	if len(rest) == 0 {
-		return buf[:n], bp, nil
-	}
-	big := make([]byte, n+len(rest))
-	copy(big, buf[:n])
-	copy(big[n:], rest)
-	return big, bp, nil
 }
 
 var errBlockTooLarge = errors.New("block part is too large")

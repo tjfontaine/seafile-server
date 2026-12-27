@@ -22,7 +22,6 @@ package main
 
 import (
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -55,20 +54,21 @@ const (
 )
 
 type uploadSession struct {
-	ID             string `json:"session_id"`
-	RepoID         string `json:"repo_id"`
-	User           string `json:"user"`
-	ParentDir      string `json:"parent_dir"`
-	FileName       string `json:"file_name"`
-	Size           int64  `json:"size"`
-	Replace        bool   `json:"replace"`
-	ExpectedFileID string `json:"expected_file_id,omitempty"`
-	SHA256         string `json:"sha256,omitempty"`
-	LastModify     int64  `json:"last_modify,omitempty"`
-	State          string `json:"state"`
-	FileID         string `json:"file_id,omitempty"` // set when committing / committed
-	Created        int64  `json:"created"`
-	Updated        int64  `json:"updated"`
+	Direct         *directCheckpoint `json:"direct_v1,omitempty"`
+	ID             string            `json:"session_id"`
+	RepoID         string            `json:"repo_id"`
+	User           string            `json:"user"`
+	ParentDir      string            `json:"parent_dir"`
+	FileName       string            `json:"file_name"`
+	Size           int64             `json:"size"`
+	Replace        bool              `json:"replace"`
+	ExpectedFileID string            `json:"expected_file_id,omitempty"`
+	SHA256         string            `json:"sha256,omitempty"`
+	LastModify     int64             `json:"last_modify,omitempty"`
+	State          string            `json:"state"`
+	FileID         string            `json:"file_id,omitempty"` // set when committing / committed
+	Created        int64             `json:"created"`
+	Updated        int64             `json:"updated"`
 }
 
 // sessionView is what clients see.
@@ -90,6 +90,7 @@ type sessionAuth struct {
 
 // Hooks, so the handlers can be tested without seaf-server and a database.
 var (
+	sessionGetRepo    = repomgr.Get
 	sessionAuthorize  = authorizeSessionToken
 	sessionCheckQuota = func(repoID string, delta int64) (bool, error) {
 		ret, err := checkQuota(repoID, delta)
@@ -161,10 +162,19 @@ func saveSession(s *uploadSession) error {
 		os.Remove(f.Name())
 		return err
 	}
-	return os.Rename(f.Name(), filepath.Join(dir, "meta.json"))
+	if err := os.Rename(f.Name(), filepath.Join(dir, "meta.json")); err != nil {
+		return err
+	}
+	if s.Direct != nil {
+		return syncDirectDir(dir)
+	}
+	return nil
 }
 
 func sessionOffset(s *uploadSession) int64 {
+	if s.Direct != nil {
+		return s.Direct.Offset
+	}
 	if s.State == sessionCommitted {
 		return s.Size
 	}
@@ -331,6 +341,12 @@ func createUploadSession(rsp http.ResponseWriter, r *http.Request, auth *session
 	if option.MaxUploadSize > 0 && uint64(*req.Size) > option.MaxUploadSize {
 		return sessionError(rsp, seafHTTPResTooLarge, "too_large", "File size is too large.", nil)
 	}
+	// Session metadata persists the client-supplied digest across restarts.
+	if req.SHA256 != "" {
+		if _, appErr := plainSessionRepo(auth.repoID); appErr != nil {
+			return appErr
+		}
+	}
 	if ok, err := sessionCheckQuota(auth.repoID, *req.Size); err != nil {
 		return &appError{fmt.Errorf("failed to check quota: %v", err), "Internal error.\n", http.StatusInternalServerError}
 	} else if !ok {
@@ -359,12 +375,20 @@ func createUploadSession(rsp http.ResponseWriter, r *http.Request, auth *session
 	if err := os.MkdirAll(sessionDir(s.ID), 0700); err != nil {
 		return &appError{err, "", http.StatusInternalServerError}
 	}
-	f, err := os.OpenFile(filepath.Join(sessionDir(s.ID), "data"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		removeSession(s.ID)
-		return &appError{err, "", http.StatusInternalServerError}
+	if os.Getenv("SEAF_DIRECT_BLOCKS") == "1" && s.SHA256 != "" && s.Size > 0 && option.FixedBlockSize == 8<<20 {
+		s.Direct = &directCheckpoint{}
+		if err := initDirect(s); err != nil {
+			removeSession(s.ID)
+			return &appError{err, "", 500}
+		}
+	} else {
+		f, err := os.OpenFile(filepath.Join(sessionDir(s.ID), "data"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			removeSession(s.ID)
+			return &appError{err, "", http.StatusInternalServerError}
+		}
+		f.Close()
 	}
-	f.Close()
 	if err := saveSession(s); err != nil {
 		removeSession(s.ID)
 		return &appError{err, "", http.StatusInternalServerError}
@@ -422,6 +446,9 @@ func putUploadSession(rsp http.ResponseWriter, r *http.Request, s *uploadSession
 		}
 		return sessionError(rsp, http.StatusRequestEntityTooLarge, code, msg, map[string]interface{}{"offset": cur})
 	}
+	if s.Direct != nil {
+		return putDirect(rsp, r, s, limit)
+	}
 	path := filepath.Join(sessionDir(s.ID), "data")
 	f, err := os.OpenFile(path, os.O_WRONLY, 0600)
 	if err != nil {
@@ -431,21 +458,27 @@ func putUploadSession(rsp http.ResponseWriter, r *http.Request, s *uploadSession
 	if _, err := f.Seek(cur, io.SeekStart); err != nil {
 		return &appError{err, "", http.StatusInternalServerError}
 	}
-	n, err := io.Copy(f, io.LimitReader(r.Body, limit+1))
-	if err == nil && n > limit {
-		err = errChunkTooLarge
+	n, err := io.Copy(f, http.MaxBytesReader(rsp, r.Body, limit))
+	if err == nil {
+		err = r.Context().Err()
+	}
+	if err == nil && r.ContentLength >= 0 && n != r.ContentLength {
+		err = io.ErrUnexpectedEOF
 	}
 	if err == nil {
 		err = f.Sync() // the offset we report must survive a crash
 	}
 	if err != nil {
 		// Keep only whole, acknowledged chunks: drop whatever this request wrote.
-		f.Truncate(cur)
-		if errors.Is(err, errChunkTooLarge) {
+		if truncateErr := f.Truncate(cur); truncateErr != nil {
+			return &appError{truncateErr, "", http.StatusInternalServerError}
+		}
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
 			return sessionError(rsp, http.StatusRequestEntityTooLarge, "chunk_too_large", "chunk too large",
 				map[string]interface{}{"offset": cur})
 		}
-		if isNetworkErr(err) {
+		if isNetworkErr(err) || errors.Is(err, io.ErrUnexpectedEOF) || r.Context().Err() != nil {
 			return &appError{nil, "", http.StatusBadRequest}
 		}
 		return &appError{err, "", http.StatusInternalServerError}
@@ -457,8 +490,6 @@ func putUploadSession(rsp http.ResponseWriter, r *http.Request, s *uploadSession
 	writeSessionJSON(rsp, http.StatusOK, s.view())
 	return nil
 }
-
-var errChunkTooLarge = errors.New("chunk too large")
 
 func cancelUploadSession(rsp http.ResponseWriter, r *http.Request, s *uploadSession) *appError {
 	if s.State == sessionCommitting {
@@ -488,21 +519,14 @@ func commitUploadSession(rsp http.ResponseWriter, r *http.Request, s *uploadSess
 	if s.State == sessionCommitted {
 		return result(true)
 	}
+	if r.Context().Err() != nil {
+		return &appError{nil, "", http.StatusBadRequest}
+	}
 	if off := sessionOffset(s); off != s.Size {
 		return sessionError(rsp, http.StatusConflict, "incomplete", "the upload is not complete",
 			map[string]interface{}{"offset": off, "size": s.Size})
 	}
 	dataPath := filepath.Join(sessionDir(s.ID), "data")
-	if s.SHA256 != "" {
-		sum, err := sha256File(dataPath)
-		if err != nil {
-			return &appError{err, "", http.StatusInternalServerError}
-		}
-		if sum != s.SHA256 {
-			return sessionError(rsp, http.StatusUnprocessableEntity, "hash_mismatch",
-				"the uploaded data does not match sha256; cancel and upload again", map[string]interface{}{"sha256": sum})
-		}
-	}
 	if ok, err := sessionCheckQuota(s.RepoID, s.Size); err != nil {
 		return &appError{fmt.Errorf("failed to check quota: %v", err), "Internal error.\n", http.StatusInternalServerError}
 	} else if !ok {
@@ -520,6 +544,10 @@ func commitUploadSession(rsp http.ResponseWriter, r *http.Request, s *uploadSess
 		// Back to open: the data is still there, the client may retry or cancel.
 		s.State = sessionOpen
 		saveSession(s)
+		var mismatch *uploadHashMismatch
+		if errors.As(appErr.Error, &mismatch) {
+			return sessionError(rsp, http.StatusUnprocessableEntity, "hash_mismatch", "the uploaded data does not match sha256; cancel and upload again", map[string]interface{}{"sha256": mismatch.actual})
+		}
 		var nc *nameCollisionError
 		if appErr.Message == "name_collision" && errors.As(appErr.Error, &nc) {
 			return sessionError(rsp, http.StatusConflict, "name_collision",
@@ -545,22 +573,45 @@ func commitUploadSession(rsp http.ResponseWriter, r *http.Request, s *uploadSess
 	s.Updated = sessionNow().Unix()
 	if err := saveSession(s); err != nil {
 		log.Warnf("upload session %.8s committed as %s but its state could not be saved: %v", s.ID, fileID, err)
+	} else if s.Direct != nil {
+		if err := os.RemoveAll(directDir(s)); err != nil {
+			log.Warnf("direct cleanup: %v", err)
+		}
 	}
 	os.Remove(dataPath)
 	return result(already)
 }
 
-func sha256File(path string) (string, error) {
-	f, err := os.Open(path)
+func plainSessionRepo(id string) (*repomgr.Repo, *appError) {
+	repo := sessionGetRepo(id)
+	if repo == nil {
+		return nil, &appError{fmt.Errorf("failed to get repo %s", id), "Failed to get repo.\n", http.StatusInternalServerError}
+	}
+	if repo.IsEncrypted {
+		return nil, &appError{nil, "Upload sessions are not supported for encrypted libraries.\n", http.StatusBadRequest}
+	}
+	return repo, nil
+}
+
+func indexSessionData(r *http.Request, s *uploadSession, repo *repomgr.Repo, path string) (indexedUpload, *appError) {
+	if s.Direct != nil {
+		u, err := indexDirect(r.Context(), s, repo.StoreID, repo.Version)
+		if err != nil {
+			return indexedUpload{}, &appError{err, "", 500}
+		}
+		return u, nil
+	}
+	u, err := indexBlocks(r.Context(), repo.StoreID, repo.Version, path, nil, nil, s.SHA256)
 	if err != nil {
-		return "", err
+		if r.Context().Err() != nil {
+			return indexedUpload{}, &appError{nil, "", http.StatusBadRequest}
+		}
+		return indexedUpload{}, &appError{fmt.Errorf("failed to index blocks: %w", err), "", http.StatusInternalServerError}
 	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
+	if u.size != s.Size {
+		return indexedUpload{}, &appError{fmt.Errorf("session %.8s indexed %d bytes, expected %d", s.ID, u.size, s.Size), "", http.StatusInternalServerError}
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return u, nil
 }
 
 // commitSessionFile indexes the data file and puts it at parent/name. Preconditions, checked on
@@ -575,12 +626,9 @@ func sha256File(path string) (string, error) {
 // the id this data indexes to, that commit happened and nothing is committed again.
 // On a failed precondition it returns a 409 appError with no message and the current id.
 func commitSessionFile(r *http.Request, s *uploadSession, dataPath string, retry bool) (string, string, bool, *appError) {
-	repo := repomgr.Get(s.RepoID)
-	if repo == nil {
-		return "", "", false, &appError{fmt.Errorf("failed to get repo %s", s.RepoID), "Failed to get repo.\n", http.StatusInternalServerError}
-	}
-	if repo.IsEncrypted {
-		return "", "", false, &appError{nil, "Upload sessions are not supported for encrypted libraries.\n", http.StatusBadRequest}
+	repo, appErr := plainSessionRepo(s.RepoID)
+	if appErr != nil {
+		return "", "", false, appErr
 	}
 	if err := checkParentDir(s.RepoID, s.ParentDir); err != nil {
 		return "", "", false, err
@@ -589,15 +637,28 @@ func commitSessionFile(r *http.Request, s *uploadSession, dataPath string, retry
 	if err != nil {
 		return "", "", false, &appError{fmt.Errorf("failed to get current gc id: %v", err), "", http.StatusInternalServerError}
 	}
-	fileID, size, err := indexBlocks(r.Context(), repo.StoreID, repo.Version, dataPath, nil, nil)
-	if err != nil {
-		return "", "", false, &appError{fmt.Errorf("failed to index blocks: %v", err), "", http.StatusInternalServerError}
+	u, appErr := indexSessionData(r, s, repo, dataPath)
+	if appErr != nil {
+		return "", "", false, appErr
 	}
-	if size != s.Size {
-		return "", "", false, &appError{fmt.Errorf("session %.8s indexed %d bytes, expected %d", s.ID, size, s.Size), "", http.StatusInternalServerError}
-	}
+	fileID, size := u.id, u.size
+	indexedRepo := repo
 	s.FileID = fileID
 	saveSession(s)
+
+	unlock, lockErr := uploadCommits.acquire(r.Context(), s.RepoID)
+	if lockErr != nil {
+		return "", "", false, &appError{lockErr, "", http.StatusRequestTimeout}
+	}
+	defer unlock()
+	// Indexing and waiting can span multiple changes to the library head.
+	repo, appErr = plainSessionRepo(s.RepoID)
+	if appErr != nil {
+		return "", "", false, appErr
+	}
+	if repo.StoreID != indexedRepo.StoreID || repo.Version != indexedRepo.Version {
+		return "", "", false, &appError{nil, "Library changed.", http.StatusConflict}
+	}
 
 	canonPath := getCanonPath(s.ParentDir)
 	fullPath := filepath.Join(canonPath, s.FileName)
@@ -617,6 +678,7 @@ func commitSessionFile(r *http.Request, s *uploadSession, dataPath string, retry
 		}
 		cur, _, _ := fsmgr.GetObjIDByPath(repo.StoreID, head.RootID, fullPath)
 		if retry && cur == fileID {
+			u.remember(indexedRepo)
 			return fileID, cur, true, nil // the earlier attempt committed it
 		}
 		switch {
@@ -642,6 +704,7 @@ func commitSessionFile(r *http.Request, s *uploadSession, dataPath string, retry
 		}
 		_, err = genNewCommit(repo, head, rootID, s.User, desc, false, gcID, true)
 		if err == nil {
+			u.remember(indexedRepo)
 			return fileID, cur, false, nil
 		}
 		if errors.Is(err, ErrGCConflict) {

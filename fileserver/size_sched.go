@@ -138,6 +138,9 @@ func computeRepoSize(args ...interface{}) error {
 		return err
 	}
 
+	if oldHead != nil {
+		fsmgr.RetireSizeRoot(repo.StoreID, oldHead.RootID, head.RootID)
+	}
 	err = notifyRepoSizeChange(repo.StoreID)
 	if err != nil {
 		log.Warnf("Failed to notify repo size change for repo %s: %v", repoID, err)

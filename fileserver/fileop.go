@@ -16,7 +16,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -1125,16 +1124,17 @@ func packFiles(ar *zip.Writer, dirent *fsmgr.SeafDirent, repo *repomgr.Repo, par
 }
 
 type recvData struct {
-	parentDir   string
-	tokenType   string
-	repoID      string
-	user        string
-	rstart      int64
-	rend        int64
-	fsize       int64
-	fileNames   []string
-	files       []string
-	fileHeaders []*multipart.FileHeader
+	expectedDigest string
+	parentDir      string
+	tokenType      string
+	repoID         string
+	user           string
+	rstart         int64
+	rend           int64
+	fsize          int64
+	fileNames      []string
+	files          []string
+	fileHeaders    []*multipart.FileHeader
 }
 
 func uploadAPICB(rsp http.ResponseWriter, r *http.Request) *appError {
@@ -1160,7 +1160,7 @@ func uploadAPICB(rsp http.ResponseWriter, r *http.Request) *appError {
 
 func setAccessControl(rsp http.ResponseWriter) {
 	rsp.Header().Set("Access-Control-Allow-Origin", "*")
-	rsp.Header().Set("Access-Control-Allow-Headers", "x-requested-with, content-type, content-range, content-disposition, accept, origin, authorization")
+	rsp.Header().Set("Access-Control-Allow-Headers", "x-requested-with, content-type, content-range, content-disposition, accept, origin, authorization, X-Seafile-Content-SHA256")
 	rsp.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 	rsp.Header().Set("Access-Control-Max-Age", "86400")
 }
@@ -1203,6 +1203,9 @@ func normalizeUTF8Path(p string) string {
 
 func doUpload(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bool) *appError {
 	setAccessControl(rsp)
+	if e := fsm.parseUploadDigest(r); e != nil {
+		return e
+	}
 
 	// Resumable chunks: stream the file part straight into the upload's temp file (no spill to a
 	// multipart temp file first). Other requests, and chunks whose file part comes before the
@@ -1221,6 +1224,9 @@ func doUpload(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bo
 		}
 	}
 	defer r.MultipartForm.RemoveAll()
+	if fsm.expectedDigest != "" && (len(r.MultipartForm.File) != 1 || len(r.MultipartForm.File["file"]) != 1) {
+		return &appError{nil, uploadDigestHeader + " requires one file", http.StatusBadRequest}
+	}
 
 	repoID := fsm.repoID
 	user := fsm.user
@@ -1362,11 +1368,7 @@ func doUpload(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bo
 		return &appError{nil, msg, seafHTTPResNoQuota}
 	}
 
-	if err := createRelativePath(repoID, parentDir, relativePath, user); err != nil {
-		return err
-	}
-
-	if err := postMultiFiles(rsp, r, repoID, newParentDir, user, fsm,
+	if err := postMultiFiles(rsp, r, repoID, parentDir, relativePath, user, fsm,
 		replaceExisted, lastModify, isAjax); err != nil {
 		return err
 	}
@@ -1836,10 +1838,10 @@ func checkFileSizeByContentLength(r *http.Request, contentLen int64) *appError {
 	return nil
 }
 
-func postMultiFiles(rsp http.ResponseWriter, r *http.Request, repoID, parentDir, user string, fsm *recvData, replace bool, lastModify int64, isAjax bool) *appError {
+func postMultiFiles(rsp http.ResponseWriter, r *http.Request, repoID, baseDir, relativePath, user string, fsm *recvData, replace bool, lastModify int64, isAjax bool) *appError {
 
 	fileNames := fsm.fileNames
-	files := fsm.files
+	parentDir := filepath.Join("/", baseDir, relativePath)
 	repo := repomgr.Get(repoID)
 	if repo == nil {
 		msg := "Failed to get repo.\n"
@@ -1880,45 +1882,30 @@ func postMultiFiles(rsp http.ResponseWriter, r *http.Request, repoID, parentDir,
 		return &appError{err, "", http.StatusInternalServerError}
 	}
 
+	var uploads []indexedUpload
 	var ids []string
 	var sizes []int64
-	if fsm.rstart >= 0 {
-		for _, filePath := range files {
-			if id, size, ok, err := preIndexFinish(r.Context(), filePath, repo.Version); err != nil {
-				os.Remove(sidecarPath(filePath)) // clearTmpFile removes the temp file and its record
-				return &appError{err, "Internal error.\n", http.StatusInternalServerError}
-			} else if ok {
-				ids = append(ids, id)
-				sizes = append(sizes, size)
-				continue
-			}
-			id, size, err := indexBlocks(r.Context(), repo.StoreID, repo.Version, filePath, nil, cryptKey)
-			if err != nil {
-				if !errors.Is(err, context.Canceled) {
-					err := fmt.Errorf("failed to index blocks: %v", err)
-					return &appError{err, "", http.StatusInternalServerError}
-				}
-				return &appError{nil, "", http.StatusInternalServerError}
-			}
-			ids = append(ids, id)
-			sizes = append(sizes, size)
+	for i := range fileNames {
+		var path string
+		var part *multipart.FileHeader
+		if fsm.rstart >= 0 {
+			path = fsm.files[i]
+		} else {
+			part = fsm.fileHeaders[i]
 		}
-	} else {
-		for _, handler := range fsm.fileHeaders {
-			id, size, err := indexBlocks(r.Context(), repo.StoreID, repo.Version, "", handler, cryptKey)
-			if err != nil {
-				if !errors.Is(err, context.Canceled) {
-					err := fmt.Errorf("failed to index blocks: %v", err)
-					return &appError{err, "", http.StatusInternalServerError}
-				}
-				return &appError{nil, "", http.StatusInternalServerError}
-			}
-			ids = append(ids, id)
-			sizes = append(sizes, size)
+		u, appErr := indexUpload(r.Context(), repo, path, part, cryptKey, fsm.expectedDigest)
+		if appErr != nil {
+			return appErr
 		}
+		uploads = append(uploads, u)
+		ids = append(ids, u.id)
+		sizes = append(sizes, u.size)
 	}
-
-	retStr, err := postFilesAndGenCommit(fileNames, repo.ID, user, canonPath, replace, ids, sizes, lastModify, gcID)
+	// A relative path can itself create a commit. Verify first.
+	if err := createRelativePath(repoID, baseDir, relativePath, user); err != nil {
+		return err
+	}
+	retStr, err := postFilesAndGenCommit(r.Context(), fileNames, repo.ID, user, canonPath, replace, ids, sizes, lastModify, gcID)
 	if err != nil {
 		var nc *nameCollisionError
 		if errors.As(err, &nc) {
@@ -1932,6 +1919,10 @@ func postMultiFiles(rsp http.ResponseWriter, r *http.Request, repoID, parentDir,
 		}
 	}
 
+	for _, u := range uploads {
+		u.remember(repo)
+	}
+	uploadReceipt(rsp, fsm.expectedDigest, repo.IsEncrypted, uploads)
 	_, ok := r.Form["ret-json"]
 	if ok || isAjax {
 		rsp.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -1983,7 +1974,28 @@ func checkFilesWithSameName(repo *repomgr.Repo, canonPath string, fileNames []st
 	return false
 }
 
-func postFilesAndGenCommit(fileNames []string, repoID string, user, canonPath string, replace bool, ids []string, sizes []int64, lastModify int64, lastGCID string) (string, error) {
+func postFilesAndGenCommit(ctx context.Context, fileNames []string, repoID string, user, canonPath string, replace bool, ids []string, sizes []int64, lastModify int64, lastGCID string) (string, error) {
+	for attempt := 1; ; attempt++ {
+		result, err := postFilesAtHead(ctx, fileNames, repoID, user, canonPath, replace, ids, sizes, lastModify, lastGCID)
+		if err != ErrConflict {
+			return result, err
+		}
+		// An external writer won. Release the local gate before backoff.
+		log.Debugf("concurrent upload retry :%d", attempt)
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(time.Duration(rand.Intn(30)+1) * 100 * time.Millisecond):
+		}
+	}
+}
+
+func postFilesAtHead(ctx context.Context, fileNames []string, repoID string, user, canonPath string, replace bool, ids []string, sizes []int64, lastModify int64, lastGCID string) (string, error) {
+	unlock, err := uploadCommits.acquire(ctx, repoID)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 	handleConncurrentUpdate := true
 	if !replace {
 		handleConncurrentUpdate = false
@@ -1999,7 +2011,6 @@ func postFilesAndGenCommit(fileNames []string, repoID string, user, canonPath st
 		return "", err
 	}
 	var names []string
-	var retryCnt int
 
 	var dents []*fsmgr.SeafDirent
 	for i, name := range fileNames {
@@ -2015,7 +2026,6 @@ func postFilesAndGenCommit(fileNames []string, repoID string, user, canonPath st
 		dents = append(dents, dent)
 	}
 
-retry:
 	rootID, err := doPostMultiFiles(repo, headCommit.RootID, canonPath, dents, user, replace, &names)
 	if err != nil {
 		err := fmt.Errorf("failed to post files to %s in repo %s: %w", canonPath, repo.ID, err)
@@ -2035,22 +2045,7 @@ retry:
 			err := fmt.Errorf("failed to generate new commit: %w", err)
 			return "", err
 		}
-		retryCnt++
-		/* Sleep random time between 0 and 3 seconds. */
-		random := rand.Intn(30) + 1
-		log.Debugf("concurrent upload retry :%d", retryCnt)
-		time.Sleep(time.Duration(random*100) * time.Millisecond)
-		repo = repomgr.Get(repoID)
-		if repo == nil {
-			err := fmt.Errorf("failed to get repo %s", repoID)
-			return "", err
-		}
-		headCommit, err = commitmgr.Load(repo.ID, repo.HeadCommitID)
-		if err != nil {
-			err := fmt.Errorf("failed to get head commit for repo %s", repo.ID)
-			return "", err
-		}
-		goto retry
+		return "", ErrConflict
 	}
 
 	go mergeVirtualRepoPool.AddTask(repo.ID, "")
@@ -2622,91 +2617,6 @@ func shouldIgnoreFile(fileName string) bool {
 	return false
 }
 
-func indexBlocks(ctx context.Context, repoID string, version int, filePath string, handler *multipart.FileHeader, cryptKey *seafileCrypt) (string, int64, error) {
-	var size int64
-	if handler != nil {
-		size = handler.Size
-	} else {
-		f, err := os.Open(filePath)
-		if err != nil {
-			err := fmt.Errorf("failed to open file: %s: %v", filePath, err)
-			return "", -1, err
-		}
-		defer f.Close()
-		fileInfo, err := f.Stat()
-		if err != nil {
-			err := fmt.Errorf("failed to stat file %s: %v", filePath, err)
-			return "", -1, err
-		}
-		size = fileInfo.Size()
-	}
-
-	if size == 0 {
-		return fsmgr.EmptySha1, 0, nil
-	}
-
-	chunkJobs := make(chan chunkingData, 10)
-	results := make(chan chunkingResult, 10)
-	go createChunkPool(ctx, int(option.MaxIndexingThreads), chunkJobs, results)
-
-	var blkSize int64
-	var offset int64
-
-	jobNum := (uint64(size) + option.FixedBlockSize - 1) / option.FixedBlockSize
-	blkIDs := make([]string, jobNum)
-
-	left := size
-	for {
-		if uint64(left) >= option.FixedBlockSize {
-			blkSize = int64(option.FixedBlockSize)
-		} else {
-			blkSize = left
-		}
-		if left > 0 {
-			job := chunkingData{repoID, filePath, handler, offset, cryptKey}
-			select {
-			case chunkJobs <- job:
-				left -= blkSize
-				offset += blkSize
-			case result := <-results:
-				if result.err != nil {
-					close(chunkJobs)
-
-					go RecoverWrapper(func() {
-						for result := range results {
-							_ = result
-						}
-					})
-					return "", -1, result.err
-				}
-				blkIDs[result.idx] = result.blkID
-			}
-		} else {
-			close(chunkJobs)
-			for result := range results {
-				if result.err != nil {
-					go RecoverWrapper(func() {
-						for result := range results {
-							_ = result
-						}
-					})
-					return "", -1, result.err
-				}
-				blkIDs[result.idx] = result.blkID
-			}
-			break
-		}
-	}
-
-	fileID, err := writeSeafile(repoID, version, size, blkIDs)
-	if err != nil {
-		err := fmt.Errorf("failed to write seafile: %v", err)
-		return "", -1, err
-	}
-
-	return fileID, size, nil
-}
-
 func writeSeafile(repoID string, version int, fileSize int64, blkIDs []string) (string, error) {
 	seafile, err := fsmgr.NewSeafile(version, fileSize, blkIDs)
 	if err != nil {
@@ -2729,53 +2639,6 @@ type chunkingData struct {
 	handler  *multipart.FileHeader
 	offset   int64
 	cryptKey *seafileCrypt
-}
-
-type chunkingResult struct {
-	idx   int64
-	blkID string
-	err   error
-}
-
-func createChunkPool(ctx context.Context, n int, chunkJobs chan chunkingData, res chan chunkingResult) {
-	defer func() {
-		if err := recover(); err != nil {
-			log.Errorf("panic: %v\n%s", err, debug.Stack())
-		}
-	}()
-	var wg sync.WaitGroup
-	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go chunkingWorker(ctx, &wg, chunkJobs, res)
-	}
-	wg.Wait()
-	close(res)
-}
-
-func chunkingWorker(ctx context.Context, wg *sync.WaitGroup, chunkJobs chan chunkingData, res chan chunkingResult) {
-	defer func() {
-		if err := recover(); err != nil {
-			log.Errorf("panic: %v\n%s", err, debug.Stack())
-		}
-	}()
-	for job := range chunkJobs {
-		select {
-		case <-ctx.Done():
-			err := context.Canceled
-			result := chunkingResult{-1, "", err}
-			res <- result
-			wg.Done()
-			return
-		default:
-		}
-
-		job := job
-		blkID, err := chunkFile(job)
-		idx := job.offset / int64(option.FixedBlockSize)
-		result := chunkingResult{idx, blkID, err}
-		res <- result
-	}
-	wg.Done()
 }
 
 func chunkFile(job chunkingData) (string, error) {
@@ -3227,11 +3090,17 @@ func updateAjaxCB(rsp http.ResponseWriter, r *http.Request) *appError {
 
 func doUpdate(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bool) *appError {
 	setAccessControl(rsp)
+	if e := fsm.parseUploadDigest(r); e != nil {
+		return e
+	}
 
 	if err := r.ParseMultipartForm(1 << 20); err != nil {
 		return &appError{nil, "", http.StatusBadRequest}
 	}
 	defer r.MultipartForm.RemoveAll()
+	if fsm.expectedDigest != "" && (len(r.MultipartForm.File) != 1 || len(r.MultipartForm.File["file"]) != 1) {
+		return &appError{nil, uploadDigestHeader + " requires one file", http.StatusBadRequest}
+	}
 
 	repoID := fsm.repoID
 	user := fsm.user
@@ -3441,45 +3310,23 @@ func putFile(rsp http.ResponseWriter, r *http.Request, repoID, parentDir, user, 
 		return &appError{err, "", http.StatusInternalServerError}
 	}
 
-	var fileID string
-	var size int64
+	var path string
+	var part *multipart.FileHeader
 	if fsm.rstart >= 0 {
-		filePath := files[0]
-		id, fileSize, err := "", int64(0), error(nil)
-		if pid, psize, ok, perr := preIndexFinish(r.Context(), filePath, repo.Version); perr != nil {
-			os.Remove(sidecarPath(filePath)) // clearTmpFile removes the temp file and its record
-			return &appError{perr, "Internal error.\n", http.StatusInternalServerError}
-		} else if ok {
-			id, fileSize = pid, psize
-		} else {
-			id, fileSize, err = indexBlocks(r.Context(), repo.StoreID, repo.Version, filePath, nil, cryptKey)
-		}
-		if err != nil {
-			if !errors.Is(err, context.Canceled) {
-				err := fmt.Errorf("failed to index blocks: %w", err)
-				return &appError{err, "", http.StatusInternalServerError}
-			}
-			return &appError{nil, "", http.StatusInternalServerError}
-		}
-		fileID = id
-		size = fileSize
+		path = files[0]
 	} else {
-		handler := fsm.fileHeaders[0]
-		id, fileSize, err := indexBlocks(r.Context(), repo.StoreID, repo.Version, "", handler, cryptKey)
-		if err != nil {
-			if !errors.Is(err, context.Canceled) {
-				err := fmt.Errorf("failed to index blocks: %w", err)
-				return &appError{err, "", http.StatusInternalServerError}
-			}
-			return &appError{nil, "", http.StatusInternalServerError}
-		}
-		fileID = id
-		size = fileSize
+		part = fsm.fileHeaders[0]
 	}
-
+	u, appErr := indexUpload(r.Context(), repo, path, part, cryptKey, fsm.expectedDigest)
+	if appErr != nil {
+		return appErr
+	}
+	fileID, size := u.id, u.size
+	indexedRepo := repo
 	fullPath := filepath.Join(parentDir, fileName)
 	oldFileID, _, _ := fsmgr.GetObjIDByPath(repo.StoreID, headCommit.RootID, fullPath)
 	if fileID == oldFileID {
+		u.remember(indexedRepo)
 		if isAjax {
 			retJSON, err := formatUpdateJSONRet(fileName, fileID, size)
 			if err != nil {
@@ -3536,6 +3383,7 @@ func putFile(rsp http.ResponseWriter, r *http.Request, repoID, parentDir, user, 
 				return &appError{fmt.Errorf("failed to get head commit for repo %s", repo.ID), "", http.StatusInternalServerError}
 			}
 		}
+		u.remember(indexedRepo)
 		return writeUpdateResult(rsp, repo, fileName, fileID, size, isAjax)
 	}
 
@@ -3556,6 +3404,7 @@ func putFile(rsp http.ResponseWriter, r *http.Request, repoID, parentDir, user, 
 		}
 	}
 
+	u.remember(indexedRepo)
 	if isAjax {
 		retJSON, err := formatUpdateJSONRet(fileName, fileID, size)
 		if err != nil {
