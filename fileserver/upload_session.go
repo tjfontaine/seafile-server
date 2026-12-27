@@ -298,6 +298,7 @@ func removeSession(id string) {
 	if !validSessionID(id) {
 		return
 	}
+	forgetPrefix(id)
 	if err := os.RemoveAll(sessionDir(id)); err != nil {
 		log.Warnf("failed to remove upload session %.8s: %v", id, err)
 	}

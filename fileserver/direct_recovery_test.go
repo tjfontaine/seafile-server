@@ -107,7 +107,14 @@ func TestDirectTiming(t *testing.T) {
 	var want string
 	for _, mode := range []string{"0", "1", "1", "0", "0", "1"} {
 		t.Run(mode, func(t *testing.T) {
-			e, id := fixture(t, data, mode)
+			if os.Getenv("STREAM_TIMING") == "1" {
+				t.Setenv("SEAF_STREAM_VERIFY", mode)
+			}
+			direct := mode
+			if os.Getenv("STREAM_TIMING") == "1" {
+				direct = "1"
+			}
+			e, id := fixture(t, data, direct)
 			start := time.Now()
 			for off := 0; off < len(data); off += 64 << 20 {
 				if c, _ := e.put(sessTokA, id, off, data[off:off+64<<20]); c != 200 {

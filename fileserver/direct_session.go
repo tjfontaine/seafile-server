@@ -26,7 +26,10 @@ type directCheckpoint struct {
 
 func directDir(s *uploadSession) string { return filepath.Join(sessionDir(s.ID), "parts") }
 func partPath(s *uploadSession, i int64) string {
-	return filepath.Join(directDir(s), fmt.Sprintf("part-%016x", i))
+	return filepath.Join(directDir(s), partName(i))
+}
+func partName(i int64) string {
+	return fmt.Sprintf("part-%016x", i)
 }
 func tailPath(s *uploadSession, b bool) string {
 	return filepath.Join(directDir(s), fmt.Sprintf("tail-%t", b))
@@ -193,6 +196,7 @@ func putDirect(w http.ResponseWriter, r *http.Request, s *uploadSession, limit i
 		return &appError{err, "", 500}
 	}
 	*s = next
+	scheduleReadback(s)
 	writeSessionJSON(w, 200, s.view())
 	return nil
 }
@@ -207,6 +211,10 @@ func indexDirect(ctx context.Context, s *uploadSession, store string, version in
 	}
 	h := sha256.New()
 	var ids []string
+	var start int64
+	if p := takePrefix(ctx, s); p != nil {
+		h, ids, start = p.h, p.ids, p.bytes
+	}
 	// One block-ID worker overlaps ordered SHA-256 with the next disk read.
 	// Each buffer is reusable only after both hashers finish with it.
 	work := make(chan []byte, 1)
@@ -223,7 +231,7 @@ func indexDirect(ctx context.Context, s *uploadSession, store string, version in
 	defer func() { close(work); worker.Wait() }()
 	var buffers [2][]byte
 	pending := 0
-	for off := int64(0); off < s.Size; {
+	for off := start; off < s.Size; {
 		if err := ctx.Err(); err != nil {
 			return zero, err
 		}
