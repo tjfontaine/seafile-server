@@ -804,6 +804,8 @@ mysql_db_new (const char *host,
 }
 
 typedef char my_bool;
+/* The client ABI uses bool in MySQL 8 and my_bool in MariaDB. */
+typedef __typeof__ (*((MYSQL_BIND *)0)->is_null) SeafBindBool;
 
 static DBConnection *
 mysql_db_get_connection (SeafDB *vdb)
@@ -965,7 +967,7 @@ _bind_params_mysql (MYSQL_STMT *stmt, MYSQL_BIND *params, int n, va_list args)
             params[i].is_null = 0;
         } else if (strcmp (type, "string") == 0) {
             const char *s = va_arg (args, const char *);
-            static my_bool yes = TRUE;
+            static SeafBindBool yes = TRUE;
             params[i].buffer_type = MYSQL_TYPE_STRING;
             params[i].buffer = g_strdup(s);
             unsigned long *plen = g_new (unsigned long, 1);
@@ -1110,7 +1112,7 @@ mysql_db_query_foreach_row (DBConnection *vconn, const char *sql,
         row.results[i].buffer_type = MYSQL_TYPE_STRING;
         row.results[i].buffer_length = DEFAULT_MYSQL_COLUMN_SIZE;
         row.results[i].length = g_new0 (unsigned long, 1);
-        row.results[i].is_null = g_new0 (my_bool, 1);
+        row.results[i].is_null = g_new0 (SeafBindBool, 1);
     }
     row.new_binds = g_new0 (MYSQL_BIND, row.column_count);
 
@@ -1213,7 +1215,7 @@ mysql_db_row_get_column_string (SeafDBRow *vrow, int i)
         row->new_binds[i].buffer_type = MYSQL_TYPE_STRING;
         row->new_binds[i].buffer_length = real_length;
         row->new_binds[i].length = g_new0 (unsigned long, 1);
-        row->new_binds[i].is_null = g_new0 (my_bool, 1);
+        row->new_binds[i].is_null = g_new0 (SeafBindBool, 1);
         if (mysql_stmt_fetch_column (row->stmt, &row->new_binds[i], i, 0) != 0) {
             seaf_warning ("Faield to fetch column: %s\n", mysql_stmt_error(row->stmt));
             return NULL;
