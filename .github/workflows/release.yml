@@ -1,0 +1,53 @@
+name: Fileserver Linux
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: fileserver
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: fileserver/go.mod
+          cache: false
+      # The storage fixtures share a configuration directory.
+      - name: Test packages serially
+        run: go test -p 1 -count=1 . ./blockmgr ./fsmgr ./objstore
+      - name: Check streaming verification for races
+        run: go test -race -count=1 -run '^TestStream' .
+      - name: Vet
+        run: go vet ./...
+      - name: Build and verify Linux binary
+        run: |
+          out="$RUNNER_TEMP/release"
+          mkdir "$out"
+          CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.arch }} go build -trimpath -o "$out/fileserver" .
+          go version -m "$out/fileserver" | grep -Fx $'\tbuild\tvcs.revision='"$GITHUB_SHA"
+          go version -m "$out/fileserver" | grep -Fx $'\tbuild\tvcs.modified=false'
+          cd "$out"
+          sha256sum fileserver > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: fileserver-${{ matrix.arch }}-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/release/fileserver
+            ${{ runner.temp }}/release/SHA256SUMS
+          if-no-files-found: error
+          overwrite: false
