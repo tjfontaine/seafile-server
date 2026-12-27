@@ -2,18 +2,25 @@ name: Seafile CI
 
 on: [push, pull_request]
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 1
-      - uses: actions/setup-python@v3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
       - name: install dependencies and test
+        # libevhtp's public hooks use pre-C23 non-prototype declarations.
+        env:
+          CFLAGS: -O2 -g -std=gnu17
         run: |
           cd $GITHUB_WORKSPACE
           ./ci/install-deps.sh
